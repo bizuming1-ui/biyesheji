@@ -1,6 +1,7 @@
-# %% ═══════════ Cell 1/4 · 环境安装 v3（并行 + 幂等 + 后台预下载模型）═══════════
+# %% ═══════════ Cell 1/4 · 环境安装 v3.1（并行 + 幂等 + 后台预下载模型）═══════════
 # 前置：Settings → Accelerator = GPU T4 x2；Internet = On
 # v3 优化：pip / apt / cloudflared / 模型权重 四路并行；已装好的组件直接跳过（重跑 ≈ 数秒）。
+# v3.1 修复：版本比较、可选 flash-linear-attention 加速（HOLO_FLA=1）、体检更严格。
 import os, sys, subprocess, shutil, re, time, json, glob, threading
 from concurrent.futures import ThreadPoolExecutor
 
@@ -71,8 +72,15 @@ def job_cloudflared():
     return "cloudflared"
 
 
-with ThreadPoolExecutor(max_workers=4) as ex:
-    futs = [ex.submit(f) for f in (job_pip_core, job_pip_extra, job_apt, job_cloudflared)]
+def job_fla():
+    """可选加速：Qwen3.5 的线性注意力默认走很慢的纯 PyTorch 回退实现。HOLO_FLA=1 时尝试安装 fla（失败不影响主流程）。"""
+    if os.environ.get("HOLO_FLA") == "1" and not has_mod("flash-linear-attention"):
+        sh("pip install -q --no-deps flash-linear-attention einops", check=False)
+    return "fla(opt)"
+
+
+with ThreadPoolExecutor(max_workers=5) as ex:
+    futs = [ex.submit(f) for f in (job_pip_core, job_pip_extra, job_apt, job_cloudflared, job_fla)]
     for f in futs:
         print("  ✔", f.result(), f"{time.time() - T_START:.0f}s")
 
@@ -130,16 +138,18 @@ for k, v in checks.items():
     print(("✅" if v else "❌"), k)
 if not all(checks.values()):
     print("⚠️ 有组件缺失：重跑本 Cell 一次（apt/下载偶发失败），仍失败请看网页「排障」。")
-if "transformers" in sys.modules and sys.modules["transformers"].__version__ < "5":
+if "transformers" in sys.modules and int(re.findall(r"\d+", sys.modules["transformers"].__version__)[0]) < 5:
     print("⚠️ 当前内核已加载旧版 transformers，请 Run → Restart session 后从 Cell 1 重新运行。")
 print(f"✅ Cell 1 完成（{time.time() - T_START:.0f}s）")
 
 
 
-# %% ═══════════ Cell 2/4 · 加载 Holo3.1-9B（定位器 + 决策器）v3 ═══════════
+# %% ═══════════ Cell 2/4 · 加载 Holo3.1-9B（定位器 + 决策器）v3.1 ═══════════
 # v3 优化：① 截图先缩到 ≤IMG_MAX_SIDE 再进模型（视觉 token 约 -35%）  ② 提示词要求 element ≤6 词（少生成 ~20 token）
 #         ③ refine 二次定位默认关闭（每次点击少一次完整前向）  ④ 结果缓存（重试/重复帧 0ms）
 #         ⑤ 加载后预热（首步不再冷启动）  ⑥ 每步返回 prefill/decode 耗时
+# v3.1 关键修复：① 显式设置 EOS（<|im_end|>/<|endoftext|>）+ stop_strings=</tool_call>，模型不再「说个没完」（自检日志里输出被拖到 128 token、单步 14s 的根因）
+#               ② 输出在第一个特殊标记处截断，杜绝 \nuser\n... 幻觉续写  ③ 预热后清空缓存
 import os, io, gc, re, json, time, base64, hashlib, threading
 from collections import OrderedDict
 import torch
@@ -197,6 +207,27 @@ def _apply_template(messages, tools=None, thinking=False):
 
 
 _SPECIAL = re.compile(r"<\|(?:im_end|endoftext|im_start)\|>")
+_EOS = {"ids": None, "stop_ok": True}
+
+
+def _eos_ids():
+    """从 tokenizer 取真正的结束符。generation_config 里常常缺 <|im_end|>，缺了模型就会一直生成到 max_new_tokens。"""
+    if _EOS["ids"] is None:
+        tok = getattr(processor, "tokenizer", processor)
+        ids = set()
+        for t in ("<|im_end|>", "<|endoftext|>"):
+            try:
+                i = tok.convert_tokens_to_ids(t)
+            except Exception:
+                i = None
+            if isinstance(i, int) and i >= 0 and i != getattr(tok, "unk_token_id", None):
+                ids.add(i)
+        base = getattr(getattr(model, "generation_config", None), "eos_token_id", None)
+        for i in (base if isinstance(base, (list, tuple)) else [base]):
+            if isinstance(i, int):
+                ids.add(i)
+        _EOS["ids"] = sorted(ids) or None
+    return _EOS["ids"]
 
 
 def fit_image(img, max_side=None):
@@ -209,8 +240,14 @@ def fit_image(img, max_side=None):
     return img.resize((max(32, int(w * s)), max(32, int(h * s))), Image.BILINEAR)
 
 
+def _cut_special(s):
+    """在第一个特殊标记处截断（模型若越过 <|im_end|> 会幻觉出 'user\\n...'，必须丢弃）。"""
+    m = _SPECIAL.search(s)
+    return (s[:m.start()] if m else s).strip()
+
+
 @torch.inference_mode()
-def _generate(text, images, max_new_tokens=128, temperature=0.0):
+def _generate(text, images, max_new_tokens=128, temperature=0.0, stop_tool_call=False):
     tok = getattr(processor, "tokenizer", processor)
     imgs = [fit_image(i) for i in images] if images else None
     inputs = processor(text=[text], images=imgs, return_tensors="pt")
@@ -223,19 +260,33 @@ def _generate(text, images, max_new_tokens=128, temperature=0.0):
                 v = v.to(model.dtype)
         feed[k] = v
     kw = dict(max_new_tokens=max_new_tokens, do_sample=temperature > 0, use_cache=True)
+    eos = _eos_ids()
+    if eos:
+        kw["eos_token_id"] = eos
+        kw["pad_token_id"] = eos[0]
     if temperature > 0:
         kw.update(temperature=temperature, top_p=0.95, top_k=20)
     else:
         kw.update(temperature=None, top_p=None, top_k=None)
+    if stop_tool_call and _EOS["stop_ok"]:
+        kw.update(stop_strings=["</tool_call>"], tokenizer=tok)
     t0 = time.perf_counter()
     with GPU_LOCK:
-        out = model.generate(**feed, **kw)
+        try:
+            out = model.generate(**feed, **kw)
+        except (TypeError, ValueError) as e:                       # 个别版本不支持 stop_strings → 关掉并重试
+            if "stop_strings" in kw:
+                _EOS["stop_ok"] = False
+                kw.pop("stop_strings", None); kw.pop("tokenizer", None)
+                out = model.generate(**feed, **kw)
+            else:
+                raise
     dt = (time.perf_counter() - t0) * 1000
     gen = out[0][feed["input_ids"].shape[-1]:]
     STATS["calls"] += 1
     STATS["gen_tokens"] += int(gen.shape[-1])
     STATS["gen_ms"] += dt
-    return _SPECIAL.sub("", tok.decode(gen, skip_special_tokens=False)).strip()
+    return _cut_special(tok.decode(gen, skip_special_tokens=False))
 
 
 # ───────────────────────── 定位器（官方 Element-localization 提示词）─────────────────────────
@@ -346,7 +397,13 @@ def _json_objs(s):
 
 _TC = re.compile(r"<tool_call>(.*?)(?:</tool_call>|$)", re.S)
 _FN = re.compile(r"<function=([\w\-\.]+)>(.*?)(?:</function>|$)", re.S)
-_PR = re.compile(r"<parameter=([\w\-\.]+)>\s*(.*?)\s*(?:</parameter>|(?=<parameter=)|$)", re.S)
+_PR = re.compile(r"<parameter=([\w\-\.]+)>\s*(.*?)\s*(?:</parameter\s*>|</parameter\b|(?=<parameter=)|(?=</function)|(?=</tool_call)|$)", re.S)
+_TAIL = re.compile(r"\s*</(?:p(?:a(?:r(?:a(?:m(?:e(?:t(?:e(?:r)?)?)?)?)?)?)?)?|f(?:u(?:n(?:c(?:t(?:i(?:o(?:n)?)?)?)?)?)?)?|t(?:o(?:o(?:l(?:_(?:c(?:a(?:l(?:l)?)?)?)?)?)?)?)?)?>?\s*$")
+
+
+def _clean_val(v):
+    """去掉被 max_new_tokens 截断的尾部标签残片，例如 'Hello Holo!\\n</parameter'（自检日志里出现过）。"""
+    return _TAIL.sub("", v).strip()
 _CALL = re.compile(r"\b(click|double_click|right_click|type|key|scroll|goto|wait|answer)\s*\((.*)\)", re.S | re.I)
 _KW = re.compile(r"(\w+)\s*=\s*(\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'|[^,)]+)")
 
@@ -406,7 +463,7 @@ def parse_action(raw):
         body = m.group(1)
         f = _FN.search(body)
         if f:
-            cands.append((f.group(1), dict(_PR.findall(f.group(2)))))
+            cands.append((f.group(1), {k: _clean_val(v) for k, v in _PR.findall(f.group(2))}))
         else:
             for d in _json_objs(body):
                 r = _from_obj(d)
@@ -466,13 +523,13 @@ def policy_step(goal, history, img, mode="browser", think_budget=0):
             if "</think>" in out:
                 thought, raw = out.split("</think>", 1)
                 if parse_action(raw) is None:                                 # 思考结束但动作被截断 → 续写
-                    raw += _generate(text + out + "\n\n", [img], 160, temperature=0.0)
+                    raw += _generate(text + out + "\n\n", [img], 160, temperature=0.0, stop_tool_call=True)
             else:                                                             # 预算耗尽 → 强制收束思考
                 thought = out
-                raw = _generate(text + out.rstrip() + "\n</think>\n\n", [img], 160, temperature=0.0)
+                raw = _generate(text + out.rstrip() + "\n</think>\n\n", [img], 160, temperature=0.0, stop_tool_call=True)
             thought = thought.replace("<think>", "").strip()
         else:                                                                 # 非思考模式 / 重试：跳过思考直接要动作
-            raw = _generate(text + ("</think>\n\n" if thinking_on else ""), [img], 140, temperature=temp)
+            raw = _generate(text + ("</think>\n\n" if thinking_on else ""), [img], 160, temperature=temp, stop_tool_call=True)
         act = parse_action(raw)
         if act:
             return act[0], act[1], thought, raw
@@ -596,6 +653,8 @@ def warmup():
         print(f"   第二次决策 {(time.perf_counter() - t0) * 1000:.0f} ms ← 这才是稳态单步延迟")
     except Exception as e:
         print("   预热跳过：", repr(e)[:160])
+    finally:
+        CACHE.clear()                                                  # 预热的假数据不能留在缓存里
 
 
 def _load(quant):
@@ -657,11 +716,11 @@ else:
     print("♻️ 模型已在内存中，跳过加载（FORCE_RELOAD=True 可强制重载）")
     selftest()
 warmup()
-print(f"✅ Cell 2 完成：{MODEL_ID} | 量化={QUANT} | 图像最长边={IMG_MAX_SIDE}")
+print(f"✅ Cell 2 完成：{MODEL_ID} | 量化={QUANT} | 图像最长边={IMG_MAX_SIDE} | EOS={_eos_ids()}")
 
 
 
-# %% ═══════════ Cell 3/4 · 执行器 v3：常驻浏览器 + 自适应稳定等待 ═══════════
+# %% ═══════════ Cell 3/4 · 执行器 v3.1：常驻浏览器 + 自适应稳定等待 ═══════════
 # v3 优化：① 单个常驻 worker 线程持有 Playwright/Chromium（每个任务只新建 context，省 1~3s 启动）
 #         ② 固定 sleep 全部换成「画面稳定即返回」的自适应等待  ③ 截图 JPEG 代替 PNG
 #         ④ 桌面模式去掉 pyautogui 的 0.12s/步停顿与 0.25s 鼠标缓动
@@ -993,7 +1052,7 @@ print("✅ Cell 3 完成：常驻 Worker + BrowserEnv(Playwright) + DesktopEnv(p
 
 
 
-# %% ═══════════ Cell 4/4 · 智能体循环 + API 服务（协议 v3）+ 公网隧道 + 自检 ═══════════
+# %% ═══════════ Cell 4/4 · 智能体循环 + API 服务（协议 v3）+ 公网隧道 + 自检 v3.1 ═══════════
 # 协议 v3（与 PowerShell 7 客户端 / 网页浏览器模拟器完全一致）：
 #   GET  /health                      → {ok, service:"holo", version, protocol, model_state, model_detail, gpus, busy, stats}
 #   GET  /logs?after=N                → {ok, next, lines[]}                       （校验 Token + 看服务端日志）
@@ -1012,7 +1071,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
-VERSION, PROTOCOL = "3.0", 3
+VERSION, PROTOCOL = "3.1", 3
 PORT = 8000
 RUN_SELFTEST = True        # 启动后用内置 /demo 页面跑一遍「截图→决策→执行」
 KEEP_ALIVE = True          # 末尾阻塞保持服务在线（Kaggle 里请保持本 Cell 运行）
@@ -1023,6 +1082,7 @@ JOB_POOL = globals().get("JOB_POOL") or ThreadPoolExecutor(max_workers=1)      #
 LOGS = globals().get("LOGS") or deque(maxlen=800)
 LOG_SEQ = globals().get("LOG_SEQ") or {"n": 0}
 ACTIVE = globals().get("ACTIVE") or {"task": None}
+SUBMIT_LOCK = globals().get("SUBMIT_LOCK") or threading.Lock()                  # 修复：并发提交任务的竞态
 
 
 def log(msg):
@@ -1134,13 +1194,18 @@ def run_task(t):
 def submit_task(goal, mode="browser", start_url="about:blank", max_steps=15, refine=False, think_budget=0):
     if mode not in ("browser", "desktop"):
         raise HTTPException(400, "mode 只能是 browser / desktop")
-    if ACTIVE["task"] is not None:
-        raise HTTPException(409, "已有任务在运行，请等待或先停止")
+    if not str(goal).strip():
+        raise HTTPException(400, "goal 不能为空")
     if start_url == "demo":
         start_url = f"http://127.0.0.1:{PORT}/demo"
-    t = Task(goal, mode, start_url, max(1, min(40, int(max_steps))), bool(refine), max(0, min(1024, int(think_budget))))
-    ACTIVE["task"] = t
-    TASKS[t.id] = t
+    with SUBMIT_LOCK:
+        if ACTIVE["task"] is not None:
+            raise HTTPException(409, "已有任务在运行，请等待或先停止")
+        t = Task(goal, mode, start_url, max(1, min(40, int(max_steps))), bool(refine), max(0, min(1024, int(think_budget))))
+        ACTIVE["task"] = t
+        TASKS[t.id] = t
+        while len(TASKS) > 30:                                      # 修复：任务（含缩略图）无限增长会撑爆内存
+            TASKS.pop(next(iter(TASKS)))
     WORKER.submit(lambda: run_task(t))
     return t
 
@@ -1339,9 +1404,9 @@ def start_tunnel():
 
     def reader():
         for line in _TUNNEL.stdout:                         # 持续读，避免管道写满
-            m = re.search(r"https://[a-z0-9\-]+\.trycloudflare\.com", line)
-            if m and not box["url"]:
-                box["url"] = m.group(0)
+            for m in re.finditer(r"https://([a-z0-9\-]+)\.trycloudflare\.com", line):
+                if m.group(1) != "api" and not box["url"]:           # 修复：错误日志里的 api.trycloudflare.com 会被误当成隧道地址
+                    box["url"] = m.group(0)
     threading.Thread(target=reader, daemon=True).start()
     for _ in range(180):
         if box["url"]:
@@ -1387,9 +1452,10 @@ if RUN_SELFTEST:
     while _t.status in ("queued", "running"):
         time.sleep(0.3)
     _tot = [sum(v for v in s["ms"].values()) for s in _t.steps]
+    _ok = _t.status == "done" and "holo" in (_t.answer or "").lower()
     print(f"🧪 自检结果：{_t.status} | answer={_t.answer!r} | 步数={len(_t.steps)} | "
           f"平均每步 {sum(_tot) / max(1, len(_tot)):.0f} ms | {_t.error or ''}")
-    print("   ✅ 链路已跑通" if _t.status == "done" else "   ⚠️ 自检未完成：见上方 step 日志；服务仍可用，可在网页里重试")
+    print("   ✅ 链路已跑通" if _ok else "   ⚠️ 自检未完成：见上方 step 日志；服务仍可用，可在网页里重试")
 
 if KEEP_ALIVE:
     print("🟢 服务在线中（保持本 Cell 运行；停止请点 ■ Interrupt）")
