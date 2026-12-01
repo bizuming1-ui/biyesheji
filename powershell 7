@@ -1,0 +1,333 @@
+#Requires -Version 7.0
+<#
+.SYNOPSIS
+  Holo PC Agent —— 用 PowerShell 7 把【本机 Windows 电脑】交给 Kaggle 上的 Holo3.1 模型操控。
+.DESCRIPTION
+  循环： 截屏 → 发给 Kaggle（/step 异步任务）→ 模型返回下一步动作 → 本机用 Win32 SendInput 执行 → 验证画面是否变化。
+  安全： ① 开始前倒计时  ② 鼠标甩到屏幕左上角 = 立即中止  ③ 按住 Esc = 中止  ④ -Confirm 每步确认
+         ⑤ 疑似危险命令（format / rm -rf / shutdown …）强制二次确认
+.EXAMPLE
+  pwsh -ExecutionPolicy Bypass -File .\holo-agent.ps1 -Test
+  pwsh -ExecutionPolicy Bypass -File .\holo-agent.ps1 -Goal "打开记事本并输入 你好，世界"
+  pwsh -ExecutionPolicy Bypass -File .\holo-agent.ps1 -Goal "..." -Confirm -ThinkBudget 256
+#>
+[CmdletBinding()]
+param(
+    [string]$Server = "https://voice.bizuming.ccwu.cc",         # Kaggle 打印的 https://xxx
+    [string]$Token = "TiiZqF8O2ePh",           # 连接串 # 后面的部分
+    [string]$Goal = "",
+    [int]$MaxSteps = 25,
+    [int]$ThinkBudget = 0,                  # >0 开启思考（更准但更慢）
+    [int]$MaxWidth = 1280,                  # 上传截图最大宽度
+    [int]$Countdown = 5,
+    [switch]$Confirm,
+    [switch]$NoRefine,
+    [switch]$Test
+)
+
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+
+if ($Server -match '^__SERVER' -or [string]::IsNullOrWhiteSpace($Server)) { throw "请用 -Server 传入 Kaggle 地址（https://xxx.trycloudflare.com 或你的 Cloudflare 域名）" }
+if ($Token -match '^__TOKEN' -or [string]::IsNullOrWhiteSpace($Token)) { throw "请用 -Token 传入连接串 # 后面的 Token" }
+$Server = $Server.Trim().TrimEnd('/')
+if ($Server -match '#') { $Token = ($Server -split '#', 2)[1]; $Server = ($Server -split '#', 2)[0] }
+
+# ───────────────────────── Win32：DPI、鼠标、键盘（SendInput，支持 Unicode） ─────────────────────────
+if (-not ('HoloWin' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class HoloWin {
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] public static extern int GetSystemMetrics(int n);
+    [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
+    [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vk);
+    [DllImport("user32.dll")] public static extern uint SendInput(uint n, INPUT[] inputs, int size);
+    [DllImport("user32.dll")] public static extern short VkKeyScan(char ch);
+
+    [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
+    [StructLayout(LayoutKind.Sequential)] public struct MOUSEINPUT { public int dx; public int dy; public uint mouseData; public uint dwFlags; public uint time; public IntPtr dwExtraInfo; }
+    [StructLayout(LayoutKind.Sequential)] public struct KEYBDINPUT { public ushort wVk; public ushort wScan; public uint dwFlags; public uint time; public IntPtr dwExtraInfo; }
+    [StructLayout(LayoutKind.Explicit)] public struct InputUnion { [FieldOffset(0)] public MOUSEINPUT mi; [FieldOffset(0)] public KEYBDINPUT ki; }
+    [StructLayout(LayoutKind.Sequential)] public struct INPUT { public uint type; public InputUnion u; }
+
+    static void Send(INPUT i) { SendInput(1, new INPUT[] { i }, Marshal.SizeOf(typeof(INPUT))); }
+
+    public static void Mouse(uint flags, int data) {
+        INPUT i = new INPUT(); i.type = 0; i.u.mi.dwFlags = flags; i.u.mi.mouseData = unchecked((uint)data); Send(i);
+    }
+    static bool IsExt(ushort vk) {
+        return (vk >= 0x21 && vk <= 0x28) || vk == 0x2D || vk == 0x2E || vk == 0x5B || vk == 0x5C || vk == 0x6F || vk == 0x90;
+    }
+    public static void Key(ushort vk, bool up) {
+        INPUT i = new INPUT(); i.type = 1; i.u.ki.wVk = vk;
+        i.u.ki.dwFlags = (up ? 2u : 0u) | (IsExt(vk) ? 1u : 0u); Send(i);
+    }
+    public static void Unicode(char c) {
+        INPUT d = new INPUT(); d.type = 1; d.u.ki.wScan = c; d.u.ki.dwFlags = 4u; Send(d);
+        INPUT u = new INPUT(); u.type = 1; u.u.ki.wScan = c; u.u.ki.dwFlags = 6u; Send(u);
+    }
+}
+'@
+}
+[void][HoloWin]::SetProcessDPIAware()
+Add-Type -AssemblyName System.Drawing
+
+$SW = [HoloWin]::GetSystemMetrics(0)      # 主显示器物理像素宽
+$SH = [HoloWin]::GetSystemMetrics(1)
+
+# ───────────────────────── 截屏 / 指纹 ─────────────────────────
+$script:JpegCodec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' } | Select-Object -First 1
+
+function Get-Screen {
+    $full = [System.Drawing.Bitmap]::new($SW, $SH, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
+    $g = [System.Drawing.Graphics]::FromImage($full)
+    $g.CopyFromScreen(0, 0, 0, 0, $full.Size, [System.Drawing.CopyPixelOperation]::SourceCopy)
+    $g.Dispose()
+    $tw = [Math]::Min($MaxWidth, $SW); $th = [int][Math]::Round($SH * $tw / $SW)
+    $small = [System.Drawing.Bitmap]::new($tw, $th, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
+    $g2 = [System.Drawing.Graphics]::FromImage($small)
+    $g2.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+    $g2.DrawImage($full, 0, 0, $tw, $th)
+    $g2.Dispose(); $full.Dispose()
+    $ep = [System.Drawing.Imaging.EncoderParameters]::new(1)
+    $ep.Param[0] = [System.Drawing.Imaging.EncoderParameter]::new([System.Drawing.Imaging.Encoder]::Quality, [long]72)
+    $ms = [System.IO.MemoryStream]::new()
+    $small.Save($ms, $script:JpegCodec, $ep)
+    # 64x36 灰度指纹，用来判断“这一步画面有没有变化”
+    $fp = [System.Drawing.Bitmap]::new(64, 36)
+    $g3 = [System.Drawing.Graphics]::FromImage($fp); $g3.DrawImage($small, 0, 0, 64, 36); $g3.Dispose()
+    $gray = [byte[]]::new(64 * 36)
+    for ($y = 0; $y -lt 36; $y++) { for ($x = 0; $x -lt 64; $x++) { $c = $fp.GetPixel($x, $y); $gray[$y * 64 + $x] = [byte](($c.R * 30 + $c.G * 59 + $c.B * 11) / 100) } }
+    $fp.Dispose(); $small.Dispose()
+    [pscustomobject]@{ B64 = [Convert]::ToBase64String($ms.ToArray()); Gray = $gray; Bytes = $ms.Length; W = $tw; H = $th }
+}
+
+function Test-Changed($a, $b) {
+    $n = 0
+    for ($i = 0; $i -lt $a.Length; $i++) { if ([Math]::Abs([int]$a[$i] - [int]$b[$i]) -gt 24) { $n++ } }
+    return ($n / $a.Length) -gt 0.002
+}
+
+# ───────────────────────── 与 Kaggle 通信 ─────────────────────────
+function Invoke-Holo {
+    param([string]$Method, [string]$Path, $Body = $null, [int]$Timeout = 60)
+    $p = @{ Uri = "$Server$Path"; Method = $Method; Headers = @{ Authorization = "Bearer $Token" }; TimeoutSec = $Timeout }
+    if ($null -ne $Body) { $p.Body = ($Body | ConvertTo-Json -Depth 8 -Compress); $p.ContentType = 'application/json; charset=utf-8' }
+    for ($try = 1; $try -le 4; $try++) {
+        try { return Invoke-RestMethod @p }
+        catch {
+            $code = $_.Exception.Response.StatusCode.value__
+            if ($code -in 400, 401, 404, 409, 503) { throw }             # 业务错误不重试
+            if ($try -eq 4) { throw }
+            Write-Host "   网络抖动（$($_.Exception.Message.Split("`n")[0])），重试 $try/3 ..." -ForegroundColor DarkYellow
+            Start-Sleep -Seconds (2 * $try)
+        }
+    }
+}
+
+function Get-NextAction($shot, $history) {
+    $body = @{ goal = $Goal; screenshot_b64 = $shot.B64; history = @($history | Select-Object -Last 8); os = 'windows'
+               refine = (-not $NoRefine.IsPresent); think_budget = $ThinkBudget }
+    $job = Invoke-Holo POST '/step' $body 90
+    $t0 = Get-Date
+    while (((Get-Date) - $t0).TotalSeconds -lt 600) {
+        Start-Sleep -Milliseconds 900
+        $r = Invoke-Holo GET "/jobs/$($job.job)" $null 30
+        if ($r.status -eq 'done') { return $r.result }
+        if ($r.status -eq 'error') { return $r.result }
+    }
+    return @{ ok = $false; error = '等待模型超时（>10 分钟）' }
+}
+
+# ───────────────────────── 动作执行 ─────────────────────────
+$VK = @{
+    ctrl = 0x11; control = 0x11; alt = 0x12; option = 0x12; shift = 0x10; win = 0x5B; cmd = 0x5B; meta = 0x5B; super = 0x5B; command = 0x5B
+    enter = 0x0D; return = 0x0D; tab = 0x09; esc = 0x1B; escape = 0x1B; space = 0x20; spacebar = 0x20; backspace = 0x08
+    delete = 0x2E; del = 0x2E; insert = 0x2D; home = 0x24; end = 0x23; pageup = 0x21; pgup = 0x21; pagedown = 0x22; pgdn = 0x22
+    left = 0x25; up = 0x26; right = 0x27; down = 0x28; arrowleft = 0x25; arrowup = 0x26; arrowright = 0x27; arrowdown = 0x28
+}
+function Get-VK([string]$k) {
+    $k = $k.ToLower()
+    if ($VK.ContainsKey($k)) { return [uint16]$VK[$k] }
+    if ($k -match '^f(\d{1,2})$') { return [uint16](0x70 + [int]$Matches[1] - 1) }
+    if ($k.Length -eq 1) {
+        $v = [HoloWin]::VkKeyScan($k[0]); if ($v -ne -1) { return [uint16]($v -band 0xFF) }
+    }
+    throw "未知按键: $k"
+}
+
+function Move-Mouse([int]$px, [int]$py) {
+    $cur = [HoloWin+POINT]::new(); [void][HoloWin]::GetCursorPos([ref]$cur)
+    $n = 8
+    for ($i = 1; $i -le $n; $i++) {                                          # 平滑移动，避免被某些 UI 忽略
+        [void][HoloWin]::SetCursorPos([int]($cur.X + ($px - $cur.X) * $i / $n), [int]($cur.Y + ($py - $cur.Y) * $i / $n))
+        Start-Sleep -Milliseconds 12
+    }
+}
+
+function Send-Text([string]$text) {
+    foreach ($ch in $text.ToCharArray()) {
+        if ($ch -eq "`n") { [HoloWin]::Key(0x0D, $false); [HoloWin]::Key(0x0D, $true) }
+        elseif ($ch -eq "`r") { continue }
+        elseif ($ch -eq "`t") { [HoloWin]::Key(0x09, $false); [HoloWin]::Key(0x09, $true) }
+        else { [HoloWin]::Unicode($ch) }
+        Start-Sleep -Milliseconds 8
+    }
+}
+
+function Send-Keys([string]$keys) {
+    foreach ($combo in ($keys -split '\s+' | Where-Object { $_ })) {
+        $parts = @($combo -split '\+' | Where-Object { $_ } | ForEach-Object { Get-VK $_ })
+        foreach ($k in $parts) { [HoloWin]::Key($k, $false); Start-Sleep -Milliseconds 15 }
+        for ($i = $parts.Count - 1; $i -ge 0; $i--) { [HoloWin]::Key($parts[$i], $true); Start-Sleep -Milliseconds 15 }
+        Start-Sleep -Milliseconds 120
+    }
+}
+
+function Invoke-Click([int]$px, [int]$py, [string]$kind) {
+    Move-Mouse $px $py
+    Start-Sleep -Milliseconds 80
+    $down, $up = if ($kind -eq 'right_click') { 0x8, 0x10 } else { 0x2, 0x4 }
+    $times = if ($kind -eq 'double_click') { 2 } else { 1 }
+    for ($i = 0; $i -lt $times; $i++) { [HoloWin]::Mouse($down, 0); Start-Sleep -Milliseconds 35; [HoloWin]::Mouse($up, 0); Start-Sleep -Milliseconds 60 }
+}
+
+$Dangerous = '(?i)(\bformat\s+[a-z]:|\bdel\s+/[sfq]|\brd\s+/s|remove-item\b.*-recurse|\brm\s+-rf|\bshutdown\b|\bdiskpart\b|\bcipher\s+/w|reg\s+delete|\bbcdedit\b)'
+
+function Invoke-Action($name, $a) {
+    switch ($name) {
+        { $_ -in 'click', 'double_click', 'right_click' } {
+            $px = [int][Math]::Round([Math]::Max(0, [Math]::Min(1000, [double]$a.x)) / 1000 * ($SW - 1))
+            $py = [int][Math]::Round([Math]::Max(0, [Math]::Min(1000, [double]$a.y)) / 1000 * ($SH - 1))
+            Invoke-Click $px $py $name
+            Start-Sleep -Milliseconds 900
+            return "$name at pixel ($px,$py)"
+        }
+        'type' {
+            Send-Text ([string]$a.text)
+            if ($a.press_enter) { Send-Keys 'enter' }
+            Start-Sleep -Milliseconds 700
+            return "typed $(([string]$a.text).Length) chars" + $(if ($a.press_enter) { ' + Enter' } else { '' })
+        }
+        'key' { Send-Keys ([string]$a.keys); Start-Sleep -Milliseconds 700; return "pressed $($a.keys)" }
+        'scroll' {
+            $dir = if ("$($a.direction)" -like 'u*') { 1 } else { -1 }
+            Move-Mouse ([int]($SW / 2)) ([int]($SH / 2))
+            [HoloWin]::Mouse(0x800, $dir * 360 * 3)
+            Start-Sleep -Milliseconds 600
+            return "scrolled $(if ($dir -gt 0) { 'up' } else { 'down' })"
+        }
+        'goto' {
+            $url = [string]$a.url
+            if ($url -notmatch '^\w+://|^about:') { $url = "https://$url" }
+            Start-Process $url                                              # 用系统默认浏览器打开，比 Ctrl+L 更可靠
+            Start-Sleep -Milliseconds 2500
+            return "opened $url in default browser"
+        }
+        'wait' { Start-Sleep -Milliseconds ([int]([double]$a.seconds * 1000)); return 'waited' }
+        default { throw "不支持的动作 $name" }
+    }
+}
+
+function Test-Abort {
+    $cur = [HoloWin+POINT]::new(); [void][HoloWin]::GetCursorPos([ref]$cur)
+    if ($cur.X -le 2 -and $cur.Y -le 2) { return '鼠标在左上角（failsafe）' }
+    if (([HoloWin]::GetAsyncKeyState(0x1B) -band 0x8000) -ne 0) { return '检测到 Esc' }
+    return $null
+}
+
+function Format-Action($name, $a) {
+    $parts = @(foreach ($k in 'element', 'text', 'keys', 'direction', 'url', 'seconds') { if ($null -ne $a.$k -and "$($a.$k)" -ne '') { "$k=$($a.$k)" } })
+    if ($null -ne $a.x) { $parts += "at=($($a.x),$($a.y))" }
+    return "$name($($parts -join ', '))"
+}
+
+# ───────────────────────── 连接自检 ─────────────────────────
+function Test-Connection-Holo {
+    Write-Host "▶ 连接 $Server ..." -ForegroundColor Cyan
+    $h = Invoke-RestMethod -Uri "$Server/health" -TimeoutSec 20
+    if ($h.service -ne 'holo') { throw "该地址不是 Holo 服务：$Server" }
+    Write-Host "  ✅ 服务在线 v$($h.version) · 模型状态: $($h.model_state) $($h.model_detail) · GPU×$($h.gpus)" -ForegroundColor Green
+    try { [void](Invoke-Holo GET '/logs?after=999999' $null 15); Write-Host "  ✅ Token 正确" -ForegroundColor Green }
+    catch { throw "Token 错误或被拒绝：$($_.Exception.Message)" }
+    if ($h.model_state -notin 'ready', 'mock') { Write-Host "  ⚠️ 模型尚未就绪（$($h.model_state)），请等 Kaggle 日志出现「模型就绪」后再下达任务" -ForegroundColor Yellow }
+    return $h
+}
+
+$health = Test-Connection-Holo
+Write-Host "  🖥  主显示器 ${SW}x${SH} 物理像素；上传截图缩放到 ≤${MaxWidth} 宽" -ForegroundColor Gray
+
+if ($Test) {
+    $s = Get-Screen
+    $path = Join-Path ([IO.Path]::GetTempPath()) 'holo-test.jpg'
+    [IO.File]::WriteAllBytes($path, [Convert]::FromBase64String($s.B64))
+    Write-Host "  ✅ 截屏正常：$($s.W)x$($s.H)，$([int]($s.Bytes / 1024)) KB → $path" -ForegroundColor Green
+    $t0 = Get-Date
+    $r = Invoke-Holo POST '/locate' @{ screenshot_b64 = $s.B64; element = 'the Start button or the search box in the taskbar' } 120
+    Write-Host "  ✅ 模型定位返回：ok=$($r.ok) x=$($r.x) y=$($r.y)（$([int]((Get-Date) - $t0).TotalSeconds) 秒）" -ForegroundColor Green
+    Write-Host "全部通过。现在可以：.\holo-agent.ps1 -Goal `"你的任务`"" -ForegroundColor Cyan
+    return
+}
+
+# ───────────────────────── 主循环 ─────────────────────────
+function Invoke-Goal {
+    Write-Host "`n🎯 任务：$Goal" -ForegroundColor Cyan
+    Write-Host "   中止方式：鼠标甩到屏幕左上角 / 按住 Esc / Ctrl+C" -ForegroundColor Yellow
+    for ($c = $Countdown; $c -gt 0; $c--) { Write-Host "   $c 秒后开始接管鼠标键盘 ..." -NoNewline; Start-Sleep 1; Write-Host "`r" -NoNewline }
+    $history = [System.Collections.Generic.List[string]]::new()
+    $last = $null; $repeats = 0; $invalid = 0
+    $shot = Get-Screen
+    for ($i = 1; $i -le $MaxSteps; $i++) {
+        $why = Test-Abort; if ($why) { Write-Host "⛔ 已中止：$why" -ForegroundColor Red; return }
+        $t0 = Get-Date
+        $res = Get-NextAction $shot $history
+        $think = [int]((Get-Date) - $t0).TotalSeconds
+        if (-not $res.ok) {
+            $invalid++
+            Write-Host "[$i] ⚠ $($res.error)" -ForegroundColor DarkYellow
+            $history.Add("$i. (your output was not a valid tool call, call exactly one tool)")
+            if ($invalid -ge 3) { Write-Host "✖ 连续 3 次失败，已停止" -ForegroundColor Red; return }
+            continue
+        }
+        $invalid = 0
+        $name = [string]$res.name; $a = $res.args
+        if ($name -eq 'answer') { Write-Host "[$i] ✅ 完成：$($a.content)" -ForegroundColor Green; return }
+        $desc = Format-Action $name $a
+        Write-Host "[$i] ($think s) $desc" -ForegroundColor White
+        if ($res.thought) { Write-Host "     💭 $($res.thought.Substring(0, [Math]::Min(160, $res.thought.Length)))" -ForegroundColor DarkGray }
+
+        $needAsk = $Confirm.IsPresent
+        if ($name -eq 'type' -and ([string]$a.text) -match $Dangerous) { Write-Host "     ⚠️ 检测到疑似危险命令，需要确认" -ForegroundColor Red; $needAsk = $true }
+        if ($needAsk) {
+            $ans = Read-Host "     执行? [y]是 / [n]跳过 / [q]退出"
+            if ($ans -eq 'q') { return }
+            if ($ans -ne 'y') { $history.Add("$i. $desc -> SKIPPED by the user, choose another approach"); continue }
+        }
+        $sig = "$name|$([int]($a.x / 25))|$([int]($a.y / 25))|$($a.text)|$($a.keys)|$($a.direction)|$($a.url)"
+        if ($sig -eq $last) { $repeats++ } else { $repeats = 1 }
+        $last = $sig
+        try { $result = Invoke-Action $name $a } catch { $result = "ERROR: $($_.Exception.Message)"; Write-Host "     ✖ $result" -ForegroundColor Red }
+        $shot2 = Get-Screen
+        $changed = Test-Changed $shot.Gray $shot2.Gray
+        $hint = if (-not $changed) { ' WARNING: nothing changed on screen, do not repeat this; try something different.' } else { '' }
+        if ($repeats -ge 3) { $hint += " You already repeated the same action $repeats times." }
+        $history.Add("$i. $desc -> $result; $(if ($changed) { 'screen changed' } else { 'screen did NOT change' }).$hint")
+        Write-Host "     → $result | $(if ($changed) { '画面已变化' } else { '画面无变化' })" -ForegroundColor $(if ($changed) { 'Green' } else { 'DarkYellow' })
+        if ($repeats -ge 5) { Write-Host "✖ 同一动作重复 5 次无进展，已中止" -ForegroundColor Red; return }
+        $shot = $shot2
+    }
+    Write-Host "⏹ 达到最大步数 $MaxSteps 仍未完成" -ForegroundColor Yellow
+}
+
+if ([string]::IsNullOrWhiteSpace($Goal)) {
+    while ($true) {
+        $Goal = Read-Host "`n请输入任务（留空退出）"
+        if ([string]::IsNullOrWhiteSpace($Goal)) { break }
+        Invoke-Goal
+    }
+}
+else { Invoke-Goal }
