@@ -1,69 +1,78 @@
 #Requires -Version 7.0
 <#
 .SYNOPSIS
-  Holo PC Agent v3.1 —— 用 PowerShell 7 把【本机 Windows 电脑】交给 Kaggle 上的 Holo3.1 模型操控（毫秒级本地链路）。
+  Holo PC Agent v4.0 —— 在 PowerShell 7 里输入一句话，立刻让 Kaggle 上的 Holo 模型操控本机 Windows。
 .DESCRIPTION
-  循环： 截屏(GDI) → POST /step?wait=25（一次往返）→ 模型返回动作 → SendInput 执行 → 自适应等待画面稳定 → 下一步。
-  v3 相对 v2 的提速：
-    · 固定 sleep（点击 ≈1170ms / 输入 700ms+8ms×字符 / 轮询 900ms）全部移除，换成「画面稳定即返回」
-    · 截屏：GDI HALFTONE 直接缩到目标尺寸（不再 4K 全屏拷贝 + 双三次缩放 + 2304 次 GetPixel）
-    · 指纹/差异/稳定检测在编译后的 C# 内完成；文本一次 SendInput 批量发送
-    · HttpClient 长连接 + 服务端长轮询（不再 900ms 睡眠轮询、不再每次重新握手）
-    · C# 编译结果缓存成 DLL（第二次启动省 ~1s）
-  v3.1 修复：① 粘贴进控制台运行时缺少连接串不再直接报错退出，改为交互询问 ② DPI 感知改用 PerMonitorV2（回退 SetProcessDPIAware）
-          ③ 连接串自动去掉引号/空白/不可见字符 ④ 启动时检测管理员窗口权限提示 ⑤ 隧道断开（HTTP 530）给出明确提示
-  安全： ① 开始前倒计时  ② 鼠标甩到屏幕左上角 = 立即中止  ③ 按住 Esc = 中止  ④ -Confirm 每步确认
-         ⑤ 疑似危险命令（format / rm -rf / shutdown …）强制二次确认
+  工作流：连接 Kaggle → 出现提示符 "Holo 任务" → 直接输入要求，回车【立即执行】（默认 0 秒倒计时）。
+  每一步：截屏(GDI) → POST /step（一次往返）→ 模型返回动作 → SendInput 执行 → 画面稳定即返回 → 下一步。
+
+  v4 相对 v3.1 的修复（针对「粘贴进控制台后连接不上 / 不执行」）：
+    ① 根因：整段脚本被粘贴进控制台时，顶层 if / else 被拆成两条命令（"else 不是 cmdlet"），主循环从未运行。
+       现在所有逻辑都封装在函数里，顶层只有函数定义和一行启动命令，粘贴 / iex / -File 三种方式行为一致。
+    ② 连接串支持多条隧道：url1|url2|url3#TOKEN（Kaggle 同时开 cloudflared + pinggy），逐个尝试。
+    ③ 连接失败不再退出：自动重试（最长 -ConnectTimeout 秒）+ DNS/TCP/代理诊断 + 仍可用 /connect 重新连。
+    ④ 任务期间网络断开：自动重连后继续，而不是整个脚本崩溃。
+    ⑤ 开始执行前自动最小化当前终端窗口（否则模型看到的是满屏终端）；结束后自动还原。-NoMinimize 可关闭。
+    ⑥ 支持 -Proxy / HOLO_PROXY；日志写入 %TEMP%\holo-agent.log；-DryRun 只看模型会怎么做、不动鼠标键盘。
+  安全： 鼠标甩到屏幕左上角 = 立即中止；按住 Esc = 中止；-Ask 每步确认；疑似危险命令强制二次确认。
 .EXAMPLE
-  pwsh -ExecutionPolicy Bypass -File .\holo-agent.ps1 -Connect "https://xxx.trycloudflare.com#TOKEN" -Test
-  pwsh -ExecutionPolicy Bypass -File .\holo-agent.ps1 -Connect "https://xxx.trycloudflare.com#TOKEN" -Goal "打开记事本并输入 你好"
-  pwsh -ExecutionPolicy Bypass -File .\holo-agent.ps1 -Connect "..." -Bench        # 只测本地链路耗时，不操作电脑
+  # 方式 A（最稳，推荐）：下载后运行
+  pwsh -ExecutionPolicy Bypass -File .\holo-agent.ps1 -Connect "https://xxx.trycloudflare.com#TOKEN"
+  # 方式 B：一行命令（命令由网页「快速开始」页面生成）
+  $env:HOLO_CONNECT='https://xxx.trycloudflare.com#TOKEN'; irm 'http://你的网页/holo.ps1?mode=paste' | iex
+  # 只测链路，不操作电脑
+  pwsh -File .\holo-agent.ps1 -Connect "..." -Test
 #>
+# <HOLO:FILE-PARAM>
 [CmdletBinding()]
 param(
-    [string]$Connect = $env:HOLO_CONNECT,   # Kaggle 打印的整行连接串：https://xxx.trycloudflare.com#TOKEN
-    [string]$Server = $env:HOLO_SERVER,     # 或分开传：-Server https://xxx -Token xxx
+    [string]$Connect = $env:HOLO_CONNECT,
+    [string]$Server = $env:HOLO_SERVER,
     [string]$Token = $env:HOLO_TOKEN,
-    [string]$Goal = "",
+    [string]$Goal = '',
     [int]$MaxSteps = 25,
-    [int]$ThinkBudget = 0,                  # >0 开启思考（更准但更慢）
-    [int]$MaxWidth = 1024,                  # 上传截图宽度（服务端也会缩到 ≤1024，再大只是浪费上传）
-    [int]$Quality = 70,                     # JPEG 质量
-    [int]$Countdown = 3,
-    [int]$Wait = 25,                        # /step 服务端长轮询秒数
-    [switch]$Confirm,
-    [switch]$Refine,                        # 开启二次放大定位（更准，但每次点击多一次完整前向 ≈ 慢 1 倍）
+    [int]$ThinkBudget = 0,
+    [int]$MaxWidth = 1024,
+    [int]$Quality = 70,
+    [int]$Countdown = 0,
+    [int]$Wait = 25,
+    [int]$ConnectTimeout = 90,
+    [string]$Proxy = $env:HOLO_PROXY,
+    [switch]$Ask,
+    [switch]$Refine,
+    [switch]$NoMinimize,
+    [switch]$DryRun,
     [switch]$Test,
-    [switch]$Bench
+    [switch]$Bench,
+    [switch]$Diag
 )
+# </HOLO:FILE-PARAM>
 
-$ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-$OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-
-# ───────────────────────── 连接参数 ─────────────────────────
-if (-not [string]::IsNullOrWhiteSpace($Connect)) { $Server = $Connect }
-if ([string]::IsNullOrWhiteSpace($Server)) {
-    # 修复：整段脚本被「粘贴进控制台」运行时没有 -Connect，旧版直接 throw；现在改为询问
-    Write-Host "未提供连接串。请粘贴 Kaggle Cell 4 打印的那一行（形如 https://xxx.trycloudflare.com#TOKEN）" -ForegroundColor Yellow
-    $Server = Read-Host "连接串"
+# ═════════════════════════ 日志 ═════════════════════════
+function Write-Holo {
+    param([string]$Msg, [string]$Color = 'Gray', [switch]$NoNewline)
+    if ($NoNewline) { Write-Host $Msg -ForegroundColor $Color -NoNewline } else { Write-Host $Msg -ForegroundColor $Color }
+    $st = $global:HoloState
+    if ($st -and $st.LogPath) {
+        try { Add-Content -LiteralPath $st.LogPath -Value ('{0:HH:mm:ss} {1}' -f (Get-Date), $Msg) -Encoding utf8 } catch { $null = $_ }
+    }
 }
-if ([string]::IsNullOrWhiteSpace($Server)) { throw "请用 -Connect 'https://xxx.trycloudflare.com#TOKEN'（Kaggle Cell 4 打印的那一行）" }
-$Server = ($Server -replace '[\u200B-\u200D\uFEFF"'']', '').Trim().TrimEnd('/')            # 去掉引号、零宽字符
-if ($Server -match '#') { $parts = $Server -split '#', 2; $Server = $parts[0].TrimEnd('/'); $Token = $parts[1].Trim() }
-if ($Server -notmatch '^https?://') { $Server = "https://$Server" }
-if ([string]::IsNullOrWhiteSpace($Token)) { $Token = Read-Host "缺少 Token（连接串里 # 后面的部分）" }
-if ([string]::IsNullOrWhiteSpace($Token)) { throw "缺少 Token：连接串里 # 后面的部分，或用 -Token 传入" }
 
-# ───────────────────────── 原生层（C#）：DPI / 输入 / GDI 截屏 / 稳定检测 ─────────────────────────
-$NativeSrc = @'
+function Get-HoloInnerMessage($ex) {
+    while ($ex.InnerException) { $ex = $ex.InnerException }
+    return ($ex.Message -split "`n")[0].Trim()
+}
+
+# ═════════════════════════ 原生层（C#）：DPI / 输入 / GDI 截屏 / 稳定检测 / 窗口控制 ═════════════════════════
+function Get-HoloNativeSource {
+    return @'
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Threading;
 
-public static class HoloWin {
+public static class HoloWinV4 {
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);
     [DllImport("user32.dll")] public static extern int GetSystemMetrics(int n);
@@ -73,6 +82,9 @@ public static class HoloWin {
     [DllImport("user32.dll")] static extern short VkKeyScan(char ch);
     [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr h);
     [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr h, IntPtr dc);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int cmd);
+    [DllImport("user32.dll")] static extern bool IsWindow(IntPtr h);
     [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr dc);
     [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleBitmap(IntPtr dc, int w, int h);
     [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr dc, IntPtr o);
@@ -91,10 +103,10 @@ public static class HoloWin {
     [StructLayout(LayoutKind.Sequential)] struct INPUT { public uint type; public InputUnion u; }
 
     public static int SW, SH;
+    public const int PW = 64, PH = 36;                       // 变化检测指纹尺寸
     public static byte[] LastGray = new byte[PW * PH];
     public static bool LastChanged;
     public static int LastElapsed;
-    public const int PW = 64, PH = 36;                       // 变化检测指纹尺寸
 
     public static void Init() {
         try { if (!SetProcessDpiAwarenessContext(new IntPtr(-4))) SetProcessDPIAware(); }   // PerMonitorV2；老系统回退
@@ -124,8 +136,7 @@ public static class HoloWin {
         }
     }
 
-    // ───── 64×36 灰度指纹（几毫秒）─────
-    public static byte[] Probe() {
+    public static byte[] Probe() {                           // 64×36 灰度指纹（几毫秒）
         byte[] px = Grab(PW, PH);
         byte[] g = new byte[PW * PH];
         for (int i = 0; i < g.Length; i++) g[i] = (byte)((px[i * 4 + 2] * 30 + px[i * 4 + 1] * 59 + px[i * 4] * 11) / 100);
@@ -209,6 +220,16 @@ public static class HoloWin {
     }
     public static int VkOf(char c) { short v = VkKeyScan(c); return v == -1 ? -1 : (v & 0xFF); }
 
+    // ───── 窗口：开始任务前最小化当前前台窗口（用户刚在里面敲回车的终端），结束后还原 ─────
+    public static IntPtr HideForeground() {
+        IntPtr h = GetForegroundWindow();
+        if (h != IntPtr.Zero) ShowWindow(h, 6);               // SW_MINIMIZE
+        return h;
+    }
+    public static void RestoreWindow(IntPtr h) {
+        if (h != IntPtr.Zero && IsWindow(h)) ShowWindow(h, 9); // SW_RESTORE
+    }
+
     // ───── 安全中止 ─────
     public static string AbortReason() {
         POINT p; GetCursorPos(out p);
@@ -218,266 +239,637 @@ public static class HoloWin {
     }
 }
 '@
-
-if (-not ('HoloWin' -as [type])) {
-    # 编译一次后缓存成 DLL：下次启动直接加载（省 ~1s）。任何一步失败都回退到内存编译。
-    $hash = [BitConverter]::ToString([Security.Cryptography.SHA1]::HashData([Text.Encoding]::UTF8.GetBytes($NativeSrc))).Replace('-', '').Substring(0, 10)
-    $dll = Join-Path ([IO.Path]::GetTempPath()) "holo-native-$hash.dll"
-    $loaded = $false
-    if (Test-Path $dll) { try { Add-Type -Path $dll -ErrorAction Stop; $loaded = $true } catch { Remove-Item $dll -Force -ErrorAction SilentlyContinue } }
-    if (-not $loaded -and -not ('HoloWin' -as [type])) {
-        try { Add-Type -TypeDefinition $NativeSrc -OutputAssembly $dll -ErrorAction Stop; Add-Type -Path $dll -ErrorAction Stop; $loaded = $true }
-        catch { Remove-Item $dll -Force -ErrorAction SilentlyContinue }
-    }
-    if (-not ('HoloWin' -as [type])) { Add-Type -TypeDefinition $NativeSrc }
 }
-Add-Type -AssemblyName System.Drawing
-[HoloWin]::Init()
-$SW = [HoloWin]::SW; $SH = [HoloWin]::SH                       # 主显示器物理像素
 
-# ───────────────────────── 截屏：GDI 直出目标尺寸 → JPEG ─────────────────────────
-$script:Codec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' } | Select-Object -First 1
-$script:EncParams = [System.Drawing.Imaging.EncoderParameters]::new(1)
-$script:EncParams.Param[0] = [System.Drawing.Imaging.EncoderParameter]::new([System.Drawing.Imaging.Encoder]::Quality, [long]$Quality)
-$script:TW = [Math]::Min($MaxWidth, $SW)
-$script:TH = [int][Math]::Round($SH * $script:TW / $SW)
-$script:Bmp = [System.Drawing.Bitmap]::new($script:TW, $script:TH, [System.Drawing.Imaging.PixelFormat]::Format32bppRgb)   # 复用，避免每步分配
-$script:BmpRect = [System.Drawing.Rectangle]::new(0, 0, $script:TW, $script:TH)
+# 仅用于在非 Windows 上自测脚本逻辑（HOLO_STUB_NATIVE=1）：与真实类同名同接口，但不碰任何系统 API
+function Get-HoloStubSource {
+    return @'
+using System;
+public static class HoloWinV4 {
+    public static int SW = 1920, SH = 1080, LastElapsed; public const int PW = 64, PH = 36;
+    public static byte[] LastGray = new byte[PW * PH]; public static bool LastChanged; static int n;
+    public static void Init() { }
+    public static byte[] Probe() { byte[] g = new byte[PW * PH]; n++; for (int i = 0; i < g.Length; i++) g[i] = (byte)(((i + n * 7) % 5 == 0) ? 255 : 10); return g; }
+    public static int DiffCount(byte[] a, byte[] b) { int c = 0; for (int i = 0; i < a.Length; i++) if (Math.Abs(a[i] - b[i]) > 8) c++; return c; }
+    public static bool Changed(byte[] a, byte[] b) { return DiffCount(a, b) >= 2; }
+    public static bool WaitStable(byte[] before, int f, int m, int p) { LastGray = Probe(); LastChanged = true; LastElapsed = 5; return true; }
+    public static void MoveTo(int x, int y) { }
+    public static void Click(int x, int y, int k, int t) { Console.WriteLine("[stub] click " + x + "," + y); }
+    public static void Wheel(int d) { }
+    public static void TypeText(string s) { Console.WriteLine("[stub] type " + s); }
+    public static void Combo(ushort[] v) { Console.WriteLine("[stub] combo " + string.Join("+", v)); }
+    public static int VkOf(char c) { return char.ToUpper(c); }
+    public static IntPtr HideForeground() { return IntPtr.Zero; }
+    public static void RestoreWindow(IntPtr h) { }
+    public static string AbortReason() { return null; }
+}
+'@
+}
 
-function Get-Screen {
-    $px = [HoloWin]::Grab($script:TW, $script:TH)
-    $bd = $script:Bmp.LockBits($script:BmpRect, [System.Drawing.Imaging.ImageLockMode]::WriteOnly, $script:Bmp.PixelFormat)
-    try { [System.Runtime.InteropServices.Marshal]::Copy($px, 0, $bd.Scan0, $px.Length) } finally { $script:Bmp.UnlockBits($bd) }
+function Initialize-HoloNative {
+    $st = $global:HoloState
+    if (-not ('HoloWinV4' -as [type])) {
+        if ($st.Stub) { Add-Type -TypeDefinition (Get-HoloStubSource) } else { Add-Type -TypeDefinition (Get-HoloNativeSource) }
+    }
+    Initialize-HoloScreenGeometry
+    # 注意：System.Drawing 的类型字面量放在独立函数里。PowerShell 在函数【首次编译】时就解析 [System.Drawing.*]，
+    # 若和 Add-Type -AssemblyName 写在同一个函数里，会在程序集加载之前就被解析而失败。
+    if (-not $st.Stub) {
+        Add-Type -AssemblyName System.Drawing
+        Initialize-HoloCapture
+    }
+}
+
+function Initialize-HoloScreenGeometry {
+    $st = $global:HoloState
+    [HoloWinV4]::Init()
+    $st.SW = [HoloWinV4]::SW
+    $st.SH = [HoloWinV4]::SH
+    $st.TW = [Math]::Min($st.MaxWidth, $st.SW)
+    $st.TH = [int][Math]::Round($st.SH * $st.TW / $st.SW)
+}
+
+function Initialize-HoloCapture {
+    $st = $global:HoloState
+    $st.Codec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' } | Select-Object -First 1
+    $st.EncParams = [System.Drawing.Imaging.EncoderParameters]::new(1)
+    $st.EncParams.Param[0] = [System.Drawing.Imaging.EncoderParameter]::new([System.Drawing.Imaging.Encoder]::Quality, [long]$st.Quality)
+    $st.Bmp = [System.Drawing.Bitmap]::new($st.TW, $st.TH, [System.Drawing.Imaging.PixelFormat]::Format32bppRgb)
+    $st.BmpRect = [System.Drawing.Rectangle]::new(0, 0, $st.TW, $st.TH)
+}
+
+function Get-HoloScreen {
+    $st = $global:HoloState
+    if ($st.Stub) {
+        return [pscustomobject]@{ B64 = $st.TinyJpeg; Gray = [HoloWinV4]::Probe(); Bytes = 0; W = 64; H = 36 }
+    }
+    return (Get-HoloScreenGdi)
+}
+
+function Get-HoloScreenGdi {
+    $st = $global:HoloState
+    $px = [HoloWinV4]::Grab($st.TW, $st.TH)
+    $bd = $st.Bmp.LockBits($st.BmpRect, [System.Drawing.Imaging.ImageLockMode]::WriteOnly, $st.Bmp.PixelFormat)
+    try { [System.Runtime.InteropServices.Marshal]::Copy($px, 0, $bd.Scan0, $px.Length) } finally { $st.Bmp.UnlockBits($bd) }
     $ms = [System.IO.MemoryStream]::new()
-    $script:Bmp.Save($ms, $script:Codec, $script:EncParams)
-    [pscustomobject]@{
-        B64 = [Convert]::ToBase64String($ms.GetBuffer(), 0, [int]$ms.Length)
-        Gray = [HoloWin]::Probe()                              # 与本帧同时刻的指纹，用来判断“这一步画面有没有变化”
-        Bytes = $ms.Length; W = $script:TW; H = $script:TH
-    }
+    try {
+        $st.Bmp.Save($ms, $st.Codec, $st.EncParams)
+        $b64 = [Convert]::ToBase64String($ms.GetBuffer(), 0, [int]$ms.Length)
+        return [pscustomobject]@{ B64 = $b64; Gray = [HoloWinV4]::Probe(); Bytes = $ms.Length; W = $st.TW; H = $st.TH }
+    } finally { $ms.Dispose() }
 }
 
-# ───────────────────────── 与 Kaggle 通信：长连接 HttpClient ─────────────────────────
-$handler = [System.Net.Http.SocketsHttpHandler]::new()
-$handler.PooledConnectionLifetime = [TimeSpan]::FromMinutes(10)
-$handler.AutomaticDecompression = [System.Net.DecompressionMethods]::All
-$handler.ConnectTimeout = [TimeSpan]::FromSeconds(15)
-$script:Http = [System.Net.Http.HttpClient]::new($handler)
-$script:Http.Timeout = [TimeSpan]::FromMinutes(5)
-$script:Http.DefaultRequestHeaders.Authorization = [System.Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', $Token)
+# ═════════════════════════ 连接串解析 / HTTP ═════════════════════════
+function ConvertFrom-HoloConnect {
+    param([string]$Text)
+    $clean = $Text -replace '[\u200B-\u200D\uFEFF\u00A0"''`<>]', ' '
+    $tok = $null
+    $m = [regex]::Matches($clean, '#([A-Za-z0-9_\-]{4,})')
+    if ($m.Count -gt 0) { $tok = $m[$m.Count - 1].Groups[1].Value }
+    $urls = [System.Collections.Generic.List[string]]::new()
+    foreach ($u in [regex]::Matches($clean, '(?i)https?://[^\s#|,;]+')) {
+        $v = $u.Value.TrimEnd('/', '.', ')')
+        if (-not $urls.Contains($v)) { $urls.Add($v) }
+    }
+    if ($urls.Count -eq 0) {
+        foreach ($u in [regex]::Matches($clean, '(?i)[a-z0-9][a-z0-9\-\.]*\.(?:trycloudflare\.com|ngrok(?:-free)?\.(?:app|io|dev)|pinggy\.(?:link|io)|loca\.lt|lhr\.life|serveo\.net)')) {
+            $v = 'https://' + $u.Value
+            if (-not $urls.Contains($v)) { $urls.Add($v) }
+        }
+    }
+    return [pscustomobject]@{ Urls = @($urls); Token = $tok }
+}
+
+function New-HoloHttp {
+    param([string]$ProxyUrl)
+    $h = [System.Net.Http.SocketsHttpHandler]::new()
+    $h.PooledConnectionLifetime = [TimeSpan]::FromMinutes(5)
+    $h.AutomaticDecompression = [System.Net.DecompressionMethods]::All
+    $h.ConnectTimeout = [TimeSpan]::FromSeconds(20)
+    $h.UseProxy = $true
+    if ($ProxyUrl) {
+        if ($ProxyUrl -notmatch '^\w+://') { $ProxyUrl = "http://$ProxyUrl" }
+        $h.Proxy = [System.Net.WebProxy]::new($ProxyUrl)
+    } else {
+        $h.DefaultProxyCredentials = [System.Net.CredentialCache]::DefaultCredentials
+    }
+    $c = [System.Net.Http.HttpClient]::new($h)
+    $c.Timeout = [TimeSpan]::FromMinutes(10)
+    return $c
+}
 
 function Invoke-Holo {
-    param([string]$Method, [string]$Path, $Body = $null, [int]$Timeout = 60)
+    param([string]$Method, [string]$Path, $Body = $null, [int]$Timeout = 60, [string]$Base = '', [int]$Retries = 3)
+    $st = $global:HoloState
+    if (-not $Base) { $Base = $st.Server }
+    if (-not $Base) { throw '尚未连接 Kaggle。请输入：/connect <Kaggle 打印的连接串>' }
+    $json = $null
+    if ($null -ne $Body) { $json = ConvertTo-Json $Body -Depth 8 -Compress }
     $err = ''
-    for ($try = 1; $try -le 4; $try++) {
-        $req = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::new($Method), "$Server$Path")
-        if ($null -ne $Body) {
-            $req.Content = [System.Net.Http.StringContent]::new((ConvertTo-Json $Body -Depth 8 -Compress), [System.Text.UTF8Encoding]::new($false), 'application/json')
-        }
+    for ($try = 1; $try -le ($Retries + 1); $try++) {
+        $req = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::new($Method), "$Base$Path")
+        [void]$req.Headers.TryAddWithoutValidation('Authorization', "Bearer $($st.Token)")
+        if ($null -ne $json) { $req.Content = [System.Net.Http.StringContent]::new($json, [System.Text.UTF8Encoding]::new($false), 'application/json') }
         $cts = [System.Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds($Timeout))
-        $fatal = $null
+        $fatal = $false
         try {
-            $resp = $script:Http.SendAsync($req, $cts.Token).GetAwaiter().GetResult()
+            $resp = $st.Http.SendAsync($req, $cts.Token).GetAwaiter().GetResult()
             $txt = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
             $code = [int]$resp.StatusCode
-            if ($code -ge 200 -and $code -lt 300) { return ($txt | ConvertFrom-Json -Depth 20) }
-            $err = "HTTP $code $($txt.Substring(0, [Math]::Min(160, $txt.Length)))"
-            if ($code -in 400, 401, 403, 404, 409, 422) { $fatal = $err }
-            elseif ($code -eq 530 -or $code -eq 1033) { $err = "隧道已断开（HTTP $code）：Kaggle 那边的 Cell 4 还在运行吗？" }      # 业务错误不重试
+            if ($code -ge 200 -and $code -lt 300) {
+                try { return ($txt | ConvertFrom-Json -Depth 20) }
+                catch { $err = '响应不是 JSON（多半是隧道错误页）：' + $txt.Substring(0, [Math]::Min(80, $txt.Length)) }
+            } else {
+                $snip = $txt.Substring(0, [Math]::Min(160, $txt.Length))
+                $err = "HTTP $code $snip"
+                if ($code -eq 401) { $err = 'HTTP 401：Token 不正确（连接串里 # 后面那段，Kaggle 每次重启都会变）'; $fatal = $true }
+                elseif ($code -in 400, 403, 404, 409, 422) { $fatal = $true }
+                elseif ($code -in 530, 502, 503, 504, 522, 523, 524) { $err = "隧道不可用（HTTP $code）：Kaggle 的 Cell 4 还在运行吗？隧道是否已重建（URL 会变）？" }
+            }
         }
-        catch { $err = $_.Exception.Message.Split("`n")[0] }
+        catch [System.OperationCanceledException] { $err = "超过 $Timeout 秒无响应" }
+        catch { $err = Get-HoloInnerMessage $_.Exception }
         finally { $req.Dispose(); $cts.Dispose() }
-        if ($fatal) { throw $fatal }
-        if ($try -eq 4) { throw "请求失败 $Path：$err" }
-        Write-Host "   网络抖动（$err），重试 $try/3 ..." -ForegroundColor DarkYellow
-        Start-Sleep -Milliseconds (400 * $try)
+        if ($fatal) { throw $err }
+        if ($try -gt $Retries) { throw "请求失败 ${Path}：$err" }
+        Write-Holo "   网络抖动（$err），重试 $try/$Retries ..." 'DarkYellow'
+        Start-Sleep -Milliseconds (500 * $try)
     }
 }
 
-function Get-NextAction($shot, $history) {
-    $body = @{ goal = $Goal; screenshot_b64 = $shot.B64; history = @($history | Select-Object -Last 6); os = 'windows'
-               refine = $Refine.IsPresent; think_budget = $ThinkBudget }
-    $r = Invoke-Holo POST "/step?wait=$Wait" $body ($Wait + 40)           # 常见情况：一次往返直接拿到 result
+function Test-HoloNetwork {
+    param([string]$Url)
+    $uri = [Uri]$Url
+    Write-Holo "  🔎 网络诊断：$($uri.Host)" 'Cyan'
+    $internet = $false
+    try {
+        $c = [System.Net.Sockets.TcpClient]::new()
+        $t = $c.ConnectAsync('1.1.1.1', 443)
+        $internet = $t.Wait(5000) -and $c.Connected
+        $c.Dispose()
+    } catch { $internet = $false }
+    Write-Holo ('     外网（1.1.1.1:443）  ' + $(if ($internet) { '✅ 通' } else { '❌ 不通：本机没有外网/被防火墙或 VPN 拦截' })) $(if ($internet) { 'Green' } else { 'Red' })
+    $ips = @()
+    try { $ips = @([System.Net.Dns]::GetHostAddresses($uri.Host)) } catch { $ips = @() }
+    if ($ips.Count -gt 0) { Write-Holo "     DNS 解析             ✅ $($ips[0])" 'Green' }
+    else { Write-Holo '     DNS 解析             ❌ 解析失败：该域名被污染/拦截。改 DNS 为 1.1.1.1 / 8.8.8.8（再 ipconfig /flushdns），或开代理后加 -Proxy http://127.0.0.1:7890' 'Red' }
+    if ($ips.Count -gt 0) {
+        $ok = $false
+        try {
+            $c = [System.Net.Sockets.TcpClient]::new()
+            $t = $c.ConnectAsync($ips[0], 443)
+            $ok = $t.Wait(8000) -and $c.Connected
+            $c.Dispose()
+        } catch { $ok = $false }
+        Write-Holo ('     TCP 443 连接         ' + $(if ($ok) { '✅ 通' } else { '❌ 超时：被防火墙/运营商拦截。换 Kaggle 打印的另一条隧道，或使用 -Proxy' })) $(if ($ok) { 'Green' } else { 'Red' })
+        if ($ok) { Write-Holo '     若以上都通但仍失败：Kaggle 的 Cell 4 已停止，或隧道已重建（把 Kaggle 最新打印的连接串重新粘贴：/connect ...）' 'Yellow' }
+    }
+}
+
+# 逐条尝试连接串里的隧道，直到有一条通；整体最长等待 MaxWaitSec（隧道 DNS 生效 / 模型加载都需要时间）
+function Connect-Holo {
+    param([string]$Text, [int]$MaxWaitSec = 90)
+    $st = $global:HoloState
+    $p = ConvertFrom-HoloConnect $Text
+    if ($p.Urls.Count -eq 0) {
+        Write-Holo '❌ 没找到网址。连接串形如 https://xxx.trycloudflare.com#TOKEN（Kaggle Cell 4 打印的那一行）' 'Red'
+        return $false
+    }
+    if ($p.Token) { $st.Token = $p.Token }
+    if (-not $st.Token) { $st.Token = (Read-Host '缺少 Token（连接串里 # 后面的部分）').Trim() }
+    if (-not $st.Token) { Write-Holo '❌ 缺少 Token' 'Red'; return $false }
+    $st.ConnectText = $Text
+    $st.Urls = $p.Urls
+    $deadline = [DateTime]::UtcNow.AddSeconds($MaxWaitSec)
+    $round = 0
+    while ($true) {
+        $round++
+        foreach ($u in $p.Urls) {
+            $base = $u.TrimEnd('/')
+            Write-Holo "▶ 连接 $base ..." 'Cyan'
+            try {
+                $sw = [Diagnostics.Stopwatch]::StartNew()
+                $h = Invoke-Holo GET '/health' $null 15 $base 0
+                if ($h.service -ne 'holo') { Write-Holo '  ⚠ 这个地址不是 Holo 服务' 'Yellow'; continue }
+                $st.Server = $base
+                $st.Health = $h
+                $ms = $sw.ElapsedMilliseconds
+                Write-Holo "  ✅ 服务在线 v$($h.version) · 模型: $($h.model_state) $($h.model_detail) · GPU×$($h.gpus)  ($ms ms)" 'Green'
+                return $true
+            } catch { Write-Holo "  ✖ $($_.Exception.Message)" 'DarkYellow' }
+        }
+        if ($round -eq 1) { Test-HoloNetwork $p.Urls[0] }
+        if ([DateTime]::UtcNow -gt $deadline) { break }
+        $nap = [Math]::Min(2 + 2 * $round, 10)
+        Write-Holo "  ⏳ ${nap} 秒后重试（隧道刚建好时 DNS 需要几十秒生效）..." 'DarkGray'
+        Start-Sleep -Seconds $nap
+    }
+    return $false
+}
+
+function Confirm-HoloToken {
+    try { [void](Invoke-Holo GET '/logs?after=999999' $null 15 '' 1); Write-Holo '  ✅ Token 正确' 'Green'; return $true }
+    catch { Write-Holo "  ❌ Token 不正确或服务拒绝访问：$($_.Exception.Message)" 'Red'; return $false }
+}
+
+function Wait-HoloModel {
+    $st = $global:HoloState
     $t0 = [DateTime]::UtcNow
-    while ($r.status -notin 'done', 'error') {                              # 兜底：服务端长轮询，完成即返回
+    while ($true) {
+        $h = Invoke-Holo GET '/health' $null 15
+        $st.Health = $h
+        if ($h.model_state -eq 'ready') { return $true }
+        if (([DateTime]::UtcNow - $t0).TotalMinutes -gt 15) { Write-Holo '⚠ 等待模型加载超过 15 分钟' 'Yellow'; return $false }
+        Write-Holo "  ⏳ 模型还在加载（$($h.model_state)）……请等 Kaggle Cell 2 完成" 'Yellow'
+        Start-Sleep -Seconds 5
+    }
+}
+
+function Get-HoloNextAction {
+    param($Shot, $History)
+    $st = $global:HoloState
+    $body = @{ goal = $st.Goal; screenshot_b64 = $Shot.B64; history = @($History | Select-Object -Last 6); os = 'windows'
+               refine = [bool]$st.Refine; think_budget = $st.ThinkBudget }
+    $r = Invoke-Holo POST "/step?wait=$($st.Wait)" $body ($st.Wait + 40)
+    $t0 = [DateTime]::UtcNow
+    while ($r.status -notin 'done', 'error') {
         if (([DateTime]::UtcNow - $t0).TotalSeconds -gt 600) { return @{ ok = $false; error = '等待模型超时（>10 分钟）' } }
         $r = Invoke-Holo GET "/jobs/$($r.job)?wait=20" $null 60
     }
     return $r.result
 }
 
-# ───────────────────────── 动作执行（无固定 sleep，由 WaitStable 决定何时返回）─────────────────────────
-$VK = @{
-    ctrl = 0x11; control = 0x11; alt = 0x12; option = 0x12; shift = 0x10; win = 0x5B; cmd = 0x5B; meta = 0x5B; super = 0x5B; command = 0x5B
-    enter = 0x0D; return = 0x0D; tab = 0x09; esc = 0x1B; escape = 0x1B; space = 0x20; spacebar = 0x20; backspace = 0x08
-    delete = 0x2E; del = 0x2E; insert = 0x2D; home = 0x24; end = 0x23; pageup = 0x21; pgup = 0x21; pagedown = 0x22; pgdn = 0x22
-    left = 0x25; up = 0x26; right = 0x27; down = 0x28; arrowleft = 0x25; arrowup = 0x26; arrowright = 0x27; arrowdown = 0x28
-}
-function Get-VK([string]$k) {
-    $k = $k.ToLower()
-    if ($VK.ContainsKey($k)) { return [uint16]$VK[$k] }
-    if ($k -match '^f(\d{1,2})$') { return [uint16](0x70 + [int]$Matches[1] - 1) }
-    if ($k.Length -eq 1) { $v = [HoloWin]::VkOf($k[0]); if ($v -ne -1) { return [uint16]$v } }
-    throw "未知按键: $k"
+# ═════════════════════════ 动作执行 ═════════════════════════
+function Get-HoloVkMap {
+    if (-not $global:HoloVK) {
+        $global:HoloVK = @{
+            ctrl = 0x11; control = 0x11; alt = 0x12; option = 0x12; shift = 0x10; win = 0x5B; cmd = 0x5B; meta = 0x5B; super = 0x5B; command = 0x5B
+            enter = 0x0D; return = 0x0D; tab = 0x09; esc = 0x1B; escape = 0x1B; space = 0x20; spacebar = 0x20; backspace = 0x08
+            delete = 0x2E; del = 0x2E; insert = 0x2D; home = 0x24; end = 0x23; pageup = 0x21; pgup = 0x21; pagedown = 0x22; pgdn = 0x22
+            left = 0x25; up = 0x26; right = 0x27; down = 0x28; arrowleft = 0x25; arrowup = 0x26; arrowright = 0x27; arrowdown = 0x28
+        }
+    }
+    return $global:HoloVK
 }
 
-function Send-Keys([string]$keys) {
-    foreach ($combo in ($keys -split '\s+' | Where-Object { $_ })) {
-        $vks = [uint16[]]@($combo -split '\+' | Where-Object { $_ } | ForEach-Object { Get-VK $_ })
-        [HoloWin]::Combo($vks)
+function Get-HoloVk {
+    param([string]$Key)
+    $map = Get-HoloVkMap
+    $k = $Key.ToLower()
+    if ($map.ContainsKey($k)) { return [uint16]$map[$k] }
+    if ($k -match '^f(\d{1,2})$') { return [uint16](0x70 + [int]$Matches[1] - 1) }
+    if ($k.Length -eq 1) {
+        $v = [HoloWinV4]::VkOf($k[0])
+        if ($v -ne -1) { return [uint16]$v }
+    }
+    throw "未知按键: $Key"
+}
+
+function Send-HoloKeys {
+    param([string]$Keys)
+    foreach ($combo in ($Keys -split '\s+' | Where-Object { $_ })) {
+        $vks = [uint16[]]@($combo -split '\+' | Where-Object { $_ } | ForEach-Object { Get-HoloVk $_ })
+        [HoloWinV4]::Combo($vks)
         Start-Sleep -Milliseconds 25
     }
 }
 
-$Dangerous = '(?i)(\bformat\s+[a-z]:|\bdel\s+/[sfq]|\brd\s+/s|remove-item\b.*-recurse|\brm\s+-rf|\bshutdown\b|\bdiskpart\b|\bcipher\s+/w|reg\s+delete|\bbcdedit\b)'
-
-# 每类动作的稳定等待参数：首次变化最长等待 / 总上限（毫秒）
-$Settle = @{ click = @(700, 2200); double_click = @(800, 2500); right_click = @(600, 1500); type = @(500, 1500)
-             key = @(700, 2200); scroll = @(400, 1200); goto = @(2500, 6000) }
-
-function Invoke-Action($name, $a) {
-    switch ($name) {
+function Invoke-HoloAction {
+    param([string]$Name, $A)
+    $st = $global:HoloState
+    switch ($Name) {
         { $_ -in 'click', 'double_click', 'right_click' } {
-            $px = [int][Math]::Round([Math]::Max(0, [Math]::Min(1000, [double]$a.x)) / 1000 * ($SW - 1))
-            $py = [int][Math]::Round([Math]::Max(0, [Math]::Min(1000, [double]$a.y)) / 1000 * ($SH - 1))
-            [HoloWin]::Click($px, $py, $(if ($name -eq 'right_click') { 1 } else { 0 }), $(if ($name -eq 'double_click') { 2 } else { 1 }))
-            return "$name at pixel ($px,$py)"
+            $px = [int][Math]::Round([Math]::Max(0, [Math]::Min(1000, [double]$A.x)) / 1000 * ($st.SW - 1))
+            $py = [int][Math]::Round([Math]::Max(0, [Math]::Min(1000, [double]$A.y)) / 1000 * ($st.SH - 1))
+            $kind = 0; if ($Name -eq 'right_click') { $kind = 1 }
+            $times = 1; if ($Name -eq 'double_click') { $times = 2 }
+            [HoloWinV4]::Click($px, $py, $kind, $times)
+            return "$Name at pixel ($px,$py)"
         }
         'type' {
-            [HoloWin]::TypeText([string]$a.text)
-            if ($a.press_enter) { Send-Keys 'enter' }
-            return "typed $(([string]$a.text).Length) chars" + $(if ($a.press_enter) { ' + Enter' } else { '' })
+            [HoloWinV4]::TypeText([string]$A.text)
+            if ($A.press_enter) { Send-HoloKeys 'enter' }
+            $extra = ''; if ($A.press_enter) { $extra = ' + Enter' }
+            return "typed $(([string]$A.text).Length) chars$extra"
         }
-        'key' { Send-Keys ([string]$a.keys); return "pressed $($a.keys)" }
+        'key' { Send-HoloKeys ([string]$A.keys); return "pressed $($A.keys)" }
         'scroll' {
-            $dir = if ("$($a.direction)" -like 'u*') { 1 } else { -1 }
-            [HoloWin]::MoveTo([int]($SW / 2), [int]($SH / 2))
-            [HoloWin]::Wheel($dir * 360 * 3)
-            return "scrolled $(if ($dir -gt 0) { 'up' } else { 'down' })"
+            $dir = -1; if ("$($A.direction)" -like 'u*') { $dir = 1 }
+            [HoloWinV4]::MoveTo([int]($st.SW / 2), [int]($st.SH / 2))
+            [HoloWinV4]::Wheel($dir * 360 * 3)
+            $word = 'down'; if ($dir -gt 0) { $word = 'up' }
+            return "scrolled $word"
         }
         'goto' {
-            $url = [string]$a.url
+            $url = [string]$A.url
             if ($url -notmatch '^\w+://|^about:') { $url = "https://$url" }
-            Start-Process $url                                              # 用系统默认浏览器打开，比 Ctrl+L 更可靠
+            Start-Process $url
             return "opened $url in default browser"
         }
-        'wait' { Start-Sleep -Milliseconds ([int]([double]$a.seconds * 1000)); return 'waited' }
-        default { throw "不支持的动作 $name" }
+        'wait' { Start-Sleep -Milliseconds ([int]([double]$A.seconds * 1000)); return 'waited' }
+        default { throw "不支持的动作 $Name" }
     }
 }
 
-function Format-Action($name, $a) {
-    $parts = @(foreach ($k in 'element', 'text', 'keys', 'direction', 'url', 'seconds') { if ($null -ne $a.$k -and "$($a.$k)" -ne '') { "$k=$($a.$k)" } })
-    if ($null -ne $a.x) { $parts += "at=($($a.x),$($a.y))" }
-    return "$name($($parts -join ', '))"
+function Format-HoloAction {
+    param([string]$Name, $A)
+    $parts = @(foreach ($k in 'element', 'text', 'keys', 'direction', 'url', 'seconds') { if ($null -ne $A.$k -and "$($A.$k)" -ne '') { "$k=$($A.$k)" } })
+    if ($null -ne $A.x) { $parts += "at=($($A.x),$($A.y))" }
+    return "$Name($($parts -join ', '))"
 }
 
-# ───────────────────────── 连接自检 ─────────────────────────
-function Test-HoloConnection {
-    Write-Host "▶ 连接 $Server ..." -ForegroundColor Cyan
-    $t0 = [Diagnostics.Stopwatch]::StartNew()
-    $h = Invoke-Holo GET '/health' $null 20
-    if ($h.service -ne 'holo') { throw "该地址不是 Holo 服务：$Server" }
-    Write-Host "  ✅ 服务在线 v$($h.version) · 模型状态: $($h.model_state) $($h.model_detail) · GPU×$($h.gpus)  ($($t0.ElapsedMilliseconds) ms)" -ForegroundColor Green
-    if ($h.model_state -ne 'ready') { Write-Host "  ⚠ 模型还没加载完，请等 Kaggle Cell 2 完成" -ForegroundColor Yellow }
-    try { [void](Invoke-Holo GET '/logs?after=999999' $null 15); Write-Host "  ✅ Token 正确" -ForegroundColor Green }
-    catch { throw "Token 不正确或服务拒绝访问：$($_.Exception.Message)" }
+# ═════════════════════════ 主循环：一个要求 → 一串动作 ═════════════════════════
+function Invoke-HoloGoal {
+    param([string]$GoalText)
+    $st = $global:HoloState
+    if (-not $st.Server) {
+        Write-Holo '⚠ 还没连上 Kaggle。输入 /connect <连接串> 重新连接。' 'Yellow'
+        return
+    }
+    $st.Goal = $GoalText
+    if ($st.Health.model_state -ne 'ready') { [void](Wait-HoloModel) }
+    Write-Holo "`n🎯 任务：$GoalText" 'Cyan'
+    Write-Holo '   中止：鼠标甩到屏幕左上角 / 按住 Esc / Ctrl+C' 'Yellow'
+    for ($c = $st.Countdown; $c -gt 0; $c--) { Write-Holo "   $c 秒后开始 ..." 'Gray'; Start-Sleep 1 }
+
+    $hwnd = [IntPtr]::Zero
+    if ($st.Native -and -not $st.NoMinimize -and -not $st.DryRun) {
+        $hwnd = [HoloWinV4]::HideForeground()        # 让出屏幕：否则模型看到的是这个终端
+        Start-Sleep -Milliseconds 450
+    }
+    try {
+        $history = [System.Collections.Generic.List[string]]::new()
+        $last = $null; $repeats = 0; $invalid = 0; $netFail = 0
+        $shot = Get-HoloScreen
+        $settle = @{ click = @(700, 2200); double_click = @(800, 2500); right_click = @(600, 1500); type = @(500, 1500)
+                     key = @(700, 2200); scroll = @(400, 1200); goto = @(2500, 6000) }
+        $dangerous = '(?i)(\bformat\s+[a-z]:|\bdel\s+/[sfq]|\brd\s+/s|remove-item\b.*-recurse|\brm\s+-rf|\bshutdown\b|\bdiskpart\b|\bcipher\s+/w|reg\s+delete|\bbcdedit\b)'
+        for ($i = 1; $i -le $st.MaxSteps; $i++) {
+            $why = [HoloWinV4]::AbortReason()
+            if ($why) { Write-Holo "⛔ 已中止：$why" 'Red'; return }
+            $t0 = [DateTime]::UtcNow
+            try { $res = Get-HoloNextAction $shot $history }
+            catch {
+                $netFail++
+                Write-Holo "[$i] ✖ 与 Kaggle 通信失败：$($_.Exception.Message)" 'Red'
+                if ($_.Exception.Message -match 'HTTP 401') { Write-Holo '   Token 已失效（Kaggle 重启过？）。复制最新连接串后输入 /connect <连接串>' 'Yellow'; return }
+                if ($netFail -ge 3) { Write-Holo '✖ 连续 3 次通信失败，已停止本次任务（输入 /connect 重新连接后可再试）' 'Red'; return }
+                Write-Holo '   尝试自动重连 ...' 'Yellow'
+                if (-not (Connect-Holo $st.ConnectText 45)) { Write-Holo '✖ 重连失败，已停止' 'Red'; return }
+                $i--
+                continue
+            }
+            $netFail = 0
+            $modelMs = [int]([DateTime]::UtcNow - $t0).TotalMilliseconds
+            if (-not $res.ok) {
+                $invalid++
+                Write-Holo "[$i] ⚠ $($res.error)" 'DarkYellow'
+                $history.Add("$i. (your output was not a valid tool call, call exactly one tool)")
+                if ($invalid -ge 3) { Write-Holo '✖ 连续 3 次模型输出无效，已停止' 'Red'; return }
+                continue
+            }
+            $invalid = 0
+            $name = [string]$res.name
+            $a = $res.args
+            if ($name -eq 'answer') { Write-Holo "[$i] ✅ 完成：$($a.content)" 'Green'; return }
+            $desc = Format-HoloAction $name $a
+            $tag = ''; if ($res.cached) { $tag = ' ⚡cache' }
+            Write-Holo "[$i] (往返 $modelMs ms$tag) $desc" 'White'
+            if ($res.thought) { Write-Holo "     💭 $($res.thought.Substring(0, [Math]::Min(160, $res.thought.Length)))" 'DarkGray' }
+            if ($st.DryRun) { Write-Holo '     （-DryRun：只展示模型决策，不执行。）' 'Yellow'; return }
+
+            $needAsk = [bool]$st.Ask
+            if ($name -eq 'type' -and ([string]$a.text) -match $dangerous) { Write-Holo '     ⚠️ 检测到疑似危险命令，需要确认' 'Red'; $needAsk = $true }
+            if ($needAsk) {
+                if ($hwnd -ne [IntPtr]::Zero) { [HoloWinV4]::RestoreWindow($hwnd) }
+                $ans = Read-Host '     执行? [y]是 / [n]跳过 / [q]退出'
+                if ($hwnd -ne [IntPtr]::Zero) { [void][HoloWinV4]::HideForeground(); Start-Sleep -Milliseconds 300 }
+                if ($ans -eq 'q') { return }
+                if ($ans -ne 'y') { $history.Add("$i. $desc -> SKIPPED by the user, choose another approach"); continue }
+            }
+            $sig = "$name|$([int]($a.x / 25))|$([int]($a.y / 25))|$($a.text)|$($a.keys)|$($a.direction)|$($a.url)"
+            if ($sig -eq $last) { $repeats++ } else { $repeats = 1 }
+            $last = $sig
+
+            $t1 = [DateTime]::UtcNow
+            try { $result = Invoke-HoloAction $name $a }
+            catch { $result = "ERROR: $($_.Exception.Message)"; Write-Holo "     ✖ $result" 'Red' }
+            $actMs = [int]([DateTime]::UtcNow - $t1).TotalMilliseconds
+            if ($name -eq 'wait') {
+                $changed = [HoloWinV4]::Changed($shot.Gray, [HoloWinV4]::Probe()); $settleMs = 0
+            } else {
+                $cfg = @(700, 2200); if ($settle.ContainsKey($name)) { $cfg = $settle[$name] }
+                $changed = [HoloWinV4]::WaitStable($shot.Gray, $cfg[0], $cfg[1], 40)
+                $settleMs = [HoloWinV4]::LastElapsed
+            }
+            $t2 = [DateTime]::UtcNow
+            $shot2 = Get-HoloScreen
+            $grabMs = [int]([DateTime]::UtcNow - $t2).TotalMilliseconds
+
+            $hint = ''
+            if (-not $changed) { $hint = ' WARNING: nothing changed on screen, do not repeat this; try something different.' }
+            if ($repeats -ge 3) { $hint += " You already repeated the same action $repeats times." }
+            $chText = 'screen did NOT change'; $chCn = '画面无变化'; $chColor = 'DarkYellow'
+            if ($changed) { $chText = 'screen changed'; $chCn = '画面已变化'; $chColor = 'Green' }
+            $history.Add("$i. $desc -> $result; $chText.$hint")
+            Write-Holo "     → $result | $chCn | 执行 ${actMs}ms · 稳定等待 ${settleMs}ms · 截屏 ${grabMs}ms" $chColor
+            if ($repeats -ge 5) { Write-Holo '✖ 同一动作重复 5 次无进展，已中止' 'Red'; return }
+            $shot = $shot2
+        }
+        Write-Holo "⏹ 达到最大步数 $($st.MaxSteps) 仍未完成（/steps N 可调大）" 'Yellow'
+    }
+    finally {
+        if ($hwnd -ne [IntPtr]::Zero) { [HoloWinV4]::RestoreWindow($hwnd) }
+    }
 }
 
-Test-HoloConnection
-$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-if ($isAdmin) { Write-Host "  ℹ 当前是管理员 PowerShell：可操作管理员窗口。若目标是普通窗口且点击无效，请改用普通权限窗口。" -ForegroundColor DarkGray }
-else { Write-Host "  ℹ 当前是普通权限：无法向「以管理员运行」的窗口发送输入（UIPI 限制）。" -ForegroundColor DarkGray }
-Write-Host "  🖥  主显示器 ${SW}x${SH} 物理像素；上传截图 ${script:TW}x${script:TH} JPEG q$Quality" -ForegroundColor Gray
-
-if ($Test -or $Bench) {
-    $n = if ($Bench) { 10 } else { 3 }
+# ═════════════════════════ 自检 / 基准 ═════════════════════════
+function Invoke-HoloSelfTest {
+    param([switch]$Full)
+    $st = $global:HoloState
+    $n = 3; if ($Full) { $n = 10 }
     $clk = [Diagnostics.Stopwatch]::StartNew(); $s = $null
-    for ($k = 0; $k -lt $n; $k++) { $s = Get-Screen }
+    for ($k = 0; $k -lt $n; $k++) { $s = Get-HoloScreen }
     $grabMs = [int]($clk.ElapsedMilliseconds / $n)
-    $clk.Restart(); for ($k = 0; $k -lt 50; $k++) { [void][HoloWin]::Probe() }
+    $clk.Restart(); for ($k = 0; $k -lt 50; $k++) { [void][HoloWinV4]::Probe() }
     $probeMs = [Math]::Round($clk.ElapsedMilliseconds / 50, 1)
     $path = Join-Path ([IO.Path]::GetTempPath()) 'holo-test.jpg'
     [IO.File]::WriteAllBytes($path, [Convert]::FromBase64String($s.B64))
-    Write-Host "  ✅ 截屏+编码 平均 $grabMs ms/帧（$($s.W)x$($s.H)，$([int]($s.Bytes / 1024)) KB → $path）" -ForegroundColor Green
-    Write-Host "  ✅ 画面指纹(Probe) 平均 $probeMs ms" -ForegroundColor Green
+    Write-Holo "  ✅ 截屏+编码 平均 $grabMs ms/帧（$($s.W)x$($s.H)，$([int]($s.Bytes / 1024)) KB → $path）" 'Green'
+    Write-Holo "  ✅ 画面指纹(Probe) 平均 $probeMs ms" 'Green'
     $clk.Restart(); for ($k = 0; $k -lt 5; $k++) { [void](Invoke-Holo GET '/health' $null 20) }
-    Write-Host "  ✅ 到服务端往返(/health) 平均 $([int]($clk.ElapsedMilliseconds / 5)) ms（长连接复用后）" -ForegroundColor Green
-    if ($Bench) { Write-Host "本地链路合计（截屏+指纹+一次往返）≈ $($grabMs + [int]$probeMs) ms + 网络；模型推理时间由 Kaggle 决定。" -ForegroundColor Cyan; return }
+    Write-Holo "  ✅ 到服务端往返(/health) 平均 $([int]($clk.ElapsedMilliseconds / 5)) ms" 'Green'
+    if ($Full) { return }
     $t0 = [DateTime]::UtcNow
     $r = Invoke-Holo POST '/locate' @{ screenshot_b64 = $s.B64; element = 'the Start button or the search box in the taskbar' } 120
-    Write-Host "  ✅ 模型定位返回：ok=$($r.ok) x=$($r.x) y=$($r.y)（$([int]([DateTime]::UtcNow - $t0).TotalMilliseconds) ms）" -ForegroundColor Green
-    Write-Host "全部通过。现在可以：.\holo-agent.ps1 -Connect `"...`" -Goal `"你的任务`"" -ForegroundColor Cyan
-    return
+    Write-Holo "  ✅ 模型定位返回：ok=$($r.ok) x=$($r.x) y=$($r.y)（$([int]([DateTime]::UtcNow - $t0).TotalMilliseconds) ms）" 'Green'
+    Write-Holo '全部通过。直接输入你的要求即可开始。' 'Cyan'
 }
 
-# ───────────────────────── 主循环 ─────────────────────────
-function Invoke-Goal {
-    Write-Host "`n🎯 任务：$Goal" -ForegroundColor Cyan
-    Write-Host "   中止方式：鼠标甩到屏幕左上角 / 按住 Esc / Ctrl+C" -ForegroundColor Yellow
-    for ($c = $Countdown; $c -gt 0; $c--) { Write-Host "   $c 秒后开始接管鼠标键盘 ..." -NoNewline; Start-Sleep 1; Write-Host "`r" -NoNewline }
-    $history = [System.Collections.Generic.List[string]]::new()
-    $last = $null; $repeats = 0; $invalid = 0
-    $shot = Get-Screen
-    for ($i = 1; $i -le $MaxSteps; $i++) {
-        $why = [HoloWin]::AbortReason(); if ($why) { Write-Host "⛔ 已中止：$why" -ForegroundColor Red; return }
-        $t0 = [DateTime]::UtcNow
-        $res = Get-NextAction $shot $history
-        $modelMs = [int]([DateTime]::UtcNow - $t0).TotalMilliseconds
-        if (-not $res.ok) {
-            $invalid++
-            Write-Host "[$i] ⚠ $($res.error)" -ForegroundColor DarkYellow
-            $history.Add("$i. (your output was not a valid tool call, call exactly one tool)")
-            if ($invalid -ge 3) { Write-Host "✖ 连续 3 次失败，已停止" -ForegroundColor Red; return }
-            continue
-        }
-        $invalid = 0
-        $name = [string]$res.name; $a = $res.args
-        if ($name -eq 'answer') { Write-Host "[$i] ✅ 完成：$($a.content)" -ForegroundColor Green; return }
-        $desc = Format-Action $name $a
-        $cacheTag = if ($res.cached) { ' ⚡cache' } else { '' }
-        Write-Host "[$i] (往返 $modelMs ms$cacheTag) $desc" -ForegroundColor White
-        if ($res.thought) { Write-Host "     💭 $($res.thought.Substring(0, [Math]::Min(160, $res.thought.Length)))" -ForegroundColor DarkGray }
+function Show-HoloStatus {
+    $st = $global:HoloState
+    $h = Invoke-Holo GET '/health' $null 15
+    $st.Health = $h
+    Write-Holo "服务器 $($st.Server)" 'Cyan'
+    Write-Holo "  模型 $($h.model_state) $($h.model_detail) · 忙碌=$($h.busy) · 调用 $($h.stats.calls) 次 · 平均生成 $($h.stats.avg_gen_ms) ms" 'Gray'
+    Write-Holo "  本机 $($st.SW)x$($st.SH) → 上传 $($st.TW)x$($st.TH) q$($st.Quality) · MaxSteps=$($st.MaxSteps) · Ask=$($st.Ask) · DryRun=$($st.DryRun) · Think=$($st.ThinkBudget) · Refine=$($st.Refine)" 'Gray'
+    Write-Holo "  日志 $($st.LogPath)" 'DarkGray'
+}
 
-        $needAsk = $Confirm.IsPresent
-        if ($name -eq 'type' -and ([string]$a.text) -match $Dangerous) { Write-Host "     ⚠️ 检测到疑似危险命令，需要确认" -ForegroundColor Red; $needAsk = $true }
-        if ($needAsk) {
-            $ans = Read-Host "     执行? [y]是 / [n]跳过 / [q]退出"
-            if ($ans -eq 'q') { return }
-            if ($ans -ne 'y') { $history.Add("$i. $desc -> SKIPPED by the user, choose another approach"); continue }
-        }
-        $sig = "$name|$([int]($a.x / 25))|$([int]($a.y / 25))|$($a.text)|$($a.keys)|$($a.direction)|$($a.url)"
-        if ($sig -eq $last) { $repeats++ } else { $repeats = 1 }
-        $last = $sig
+function Show-HoloHelp {
+    Write-Holo '直接输入一句话 = 立即执行，例如：打开记事本并输入 你好' 'Cyan'
+    Write-Holo '  /status            查看连接与参数        /test       自检（截屏+往返+模型定位）' 'Gray'
+    Write-Holo '  /connect <连接串>   重新连接 / 切换 Kaggle   /bench      只测本地链路耗时' 'Gray'
+    Write-Holo '  /diag              网络诊断              /steps N    最大步数' 'Gray'
+    Write-Holo '  /ask on|off        每步确认              /dry on|off 只看决策不执行' 'Gray'
+    Write-Holo '  /think N           思考预算(0=关)         /refine on|off 二次放大定位' 'Gray'
+    Write-Holo '  /countdown N       开始前倒计时秒数       /min on|off 开始前最小化本终端' 'Gray'
+    Write-Holo '  /quit              退出' 'Gray'
+}
 
-        $t1 = [DateTime]::UtcNow
-        try { $result = Invoke-Action $name $a } catch { $result = "ERROR: $($_.Exception.Message)"; Write-Host "     ✖ $result" -ForegroundColor Red }
-        $actMs = [int]([DateTime]::UtcNow - $t1).TotalMilliseconds
-        if ($name -eq 'wait') { $changed = [HoloWin]::Changed($shot.Gray, [HoloWin]::Probe()); $settleMs = 0 }
-        else {
-            $cfg = if ($Settle.ContainsKey($name)) { $Settle[$name] } else { @(700, 2200) }
-            $changed = [HoloWin]::WaitStable($shot.Gray, $cfg[0], $cfg[1], 40)
-            $settleMs = [HoloWin]::LastElapsed
-        }
-        $t2 = [DateTime]::UtcNow
-        $shot2 = Get-Screen
-        $grabMs = [int]([DateTime]::UtcNow - $t2).TotalMilliseconds
+function ConvertTo-HoloBool {
+    param([string]$Text, [bool]$Default)
+    if (-not $Text) { return $Default }
+    return ($Text.Trim().ToLower() -in 'on', 'true', '1', 'yes', 'y')
+}
 
-        $hint = if (-not $changed) { ' WARNING: nothing changed on screen, do not repeat this; try something different.' } else { '' }
-        if ($repeats -ge 3) { $hint += " You already repeated the same action $repeats times." }
-        $history.Add("$i. $desc -> $result; $(if ($changed) { 'screen changed' } else { 'screen did NOT change' }).$hint")
-        Write-Host "     → $result | $(if ($changed) { '画面已变化' } else { '画面无变化' }) | 执行 ${actMs}ms · 稳定等待 ${settleMs}ms · 截屏 ${grabMs}ms" -ForegroundColor $(if ($changed) { 'Green' } else { 'DarkYellow' })
-        if ($repeats -ge 5) { Write-Host "✖ 同一动作重复 5 次无进展，已中止" -ForegroundColor Red; return }
-        $shot = $shot2
+function Invoke-HoloCommand {
+    param([string]$Line)
+    $st = $global:HoloState
+    $parts = $Line.Substring(1).Trim() -split '\s+', 2
+    $cmd = $parts[0].ToLower()
+    $arg = ''; if ($parts.Count -gt 1) { $arg = $parts[1] }
+    switch ($cmd) {
+        'help' { Show-HoloHelp }
+        'h' { Show-HoloHelp }
+        '?' { Show-HoloHelp }
+        'status' { Show-HoloStatus }
+        'test' { Invoke-HoloSelfTest }
+        'bench' { Invoke-HoloSelfTest -Full }
+        'diag' { if ($st.Urls) { Test-HoloNetwork $st.Urls[0] } else { Write-Holo '还没有连接串' 'Yellow' } }
+        'connect' {
+            if (-not $arg) { $arg = Read-Host '粘贴 Kaggle 打印的连接串' }
+            if (Connect-Holo $arg $st.ConnectTimeout) {
+                if (-not (Confirm-HoloToken)) { $st.Server = ''; Write-Holo '   Token 不对：请复制 Kaggle 最新的整行连接串' 'Yellow' }
+            }
+        }
+        'steps' { $st.MaxSteps = [Math]::Max(1, [Math]::Min(60, [int]$arg)); Write-Holo "MaxSteps = $($st.MaxSteps)" 'Green' }
+        'ask' { $st.Ask = ConvertTo-HoloBool $arg (-not $st.Ask); Write-Holo "Ask = $($st.Ask)" 'Green' }
+        'dry' { $st.DryRun = ConvertTo-HoloBool $arg (-not $st.DryRun); Write-Holo "DryRun = $($st.DryRun)" 'Green' }
+        'think' { $st.ThinkBudget = [Math]::Max(0, [int]$arg); Write-Holo "ThinkBudget = $($st.ThinkBudget)" 'Green' }
+        'refine' { $st.Refine = ConvertTo-HoloBool $arg (-not $st.Refine); Write-Holo "Refine = $($st.Refine)" 'Green' }
+        'countdown' { $st.Countdown = [Math]::Max(0, [int]$arg); Write-Holo "Countdown = $($st.Countdown)" 'Green' }
+        'min' { $st.NoMinimize = -not (ConvertTo-HoloBool $arg $st.NoMinimize); Write-Holo "开始前最小化终端 = $(-not $st.NoMinimize)" 'Green' }
+        default { Write-Holo "未知命令 /$cmd，输入 /help 查看" 'Yellow' }
     }
-    Write-Host "⏹ 达到最大步数 $MaxSteps 仍未完成" -ForegroundColor Yellow
 }
 
-if (-not [string]::IsNullOrWhiteSpace($Goal)) { Invoke-Goal }
-else {
+function Start-HoloRepl {
+    Write-Holo '' 'Gray'
+    Write-Holo '💬 现在直接输入你的要求，回车【立即执行】。（/help 查看命令，/quit 退出）' 'Cyan'
     while ($true) {
-        $Goal = Read-Host "`n请输入任务（留空退出）"
-        if ([string]::IsNullOrWhiteSpace($Goal)) { break }
-        Invoke-Goal
+        $line = Read-Host 'Holo 任务'
+        if ($null -eq $line) { break }
+        $line = $line.Trim()
+        if (-not $line) { continue }
+        if ($line -match '^(?i:exit|quit|q|/q|/quit|/exit)$') { break }
+        try {
+            if ($line.StartsWith('/')) { Invoke-HoloCommand $line } else { Invoke-HoloGoal $line }
+        } catch { Write-Holo "✖ $($_.Exception.Message)" 'Red' }
     }
+    Write-Holo '已退出。再次输入 Start-Holo 或 holo "任务" 可继续（连接状态保留在本会话）。' 'Gray'
 }
+
+# 退出 REPL 后在同一会话里直接 holo "打开记事本" 即可复用连接
+function holo {
+    param([Parameter(ValueFromRemainingArguments = $true)][string[]]$Text)
+    $line = ($Text -join ' ').Trim()
+    if (-not $line) { Start-HoloRepl; return }
+    Invoke-HoloGoal $line
+}
+
+# ═════════════════════════ 入口 ═════════════════════════
+function Start-Holo {
+    [CmdletBinding()]
+    param(
+        [string]$Connect = $env:HOLO_CONNECT,
+        [string]$Server = $env:HOLO_SERVER,
+        [string]$Token = $env:HOLO_TOKEN,
+        [string]$Goal = '',
+        [int]$MaxSteps = 25,
+        [int]$ThinkBudget = 0,
+        [int]$MaxWidth = 1024,
+        [int]$Quality = 70,
+        [int]$Countdown = 0,
+        [int]$Wait = 25,
+        [int]$ConnectTimeout = 90,
+        [string]$Proxy = $env:HOLO_PROXY,
+        [switch]$Ask,
+        [switch]$Refine,
+        [switch]$NoMinimize,
+        [switch]$DryRun,
+        [switch]$Test,
+        [switch]$Bench,
+        [switch]$Diag
+    )
+    $ErrorActionPreference = 'Stop'
+    [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+    $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+
+    if ($PSVersionTable.PSVersion.Major -lt 7) {
+        Write-Host '需要 PowerShell 7+（你现在是 Windows PowerShell 5.1）。安装：winget install Microsoft.PowerShell ，然后运行 pwsh' -ForegroundColor Red
+        return
+    }
+    $stub = ($env:HOLO_STUB_NATIVE -eq '1')
+    if (-not $IsWindows -and -not $stub) {
+        Write-Host '本脚本通过 Win32 API 操控 Windows 桌面，只能在 Windows 的 PowerShell 7 里运行。' -ForegroundColor Red
+        return
+    }
+    $global:HoloState = @{
+        Version = '4.0'; Stub = $stub; Native = $true; Goal = ''
+        MaxSteps = $MaxSteps; ThinkBudget = $ThinkBudget; MaxWidth = $MaxWidth; Quality = $Quality; Countdown = $Countdown; Wait = $Wait
+        ConnectTimeout = $ConnectTimeout; Ask = [bool]$Ask; Refine = [bool]$Refine; NoMinimize = [bool]$NoMinimize; DryRun = [bool]$DryRun
+        Token = $Token; Server = ''; Urls = @(); ConnectText = ''; Health = @{ model_state = 'unknown' }
+        LogPath = (Join-Path ([IO.Path]::GetTempPath()) 'holo-agent.log')
+        TinyJpeg = '/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA='
+    }
+    $st = $global:HoloState
+    Write-Holo "═══ Holo PC Agent v$($st.Version) ═══  PowerShell $($PSVersionTable.PSVersion) · 日志 $($st.LogPath)" 'Cyan'
+    if ($stub) { Write-Holo '（HOLO_STUB_NATIVE=1：非 Windows 自测模式，不会操作任何设备）' 'DarkGray' }
+
+    Initialize-HoloNative
+    $st.Http = New-HoloHttp $Proxy
+    if ($Proxy) { Write-Holo "  使用代理 $Proxy" 'DarkGray' }
+    Write-Holo "  🖥  主显示器 $($st.SW)x$($st.SH) 物理像素；上传截图 $($st.TW)x$($st.TH) JPEG q$($st.Quality)" 'Gray'
+    if (-not $stub) {
+        $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+        $adminMsg = '  ℹ 当前是普通权限：无法向「以管理员运行」的窗口发送输入（UIPI 限制）。'
+        if ($isAdmin) { $adminMsg = '  ℹ 当前是管理员 PowerShell：可操作所有窗口。' }
+        Write-Holo $adminMsg 'DarkGray'
+    }
+
+    # ── 取得连接串：参数 / 环境变量 / 询问（直到粘贴了有效的内容，或直接回车跳过）──
+    $text = $Connect
+    if ([string]::IsNullOrWhiteSpace($text)) { $text = $Server }
+    if ([string]::IsNullOrWhiteSpace($text)) {
+        Write-Holo '未提供连接串。请粘贴 Kaggle Cell 4 打印的那一行（形如 https://xxx.trycloudflare.com#TOKEN，可含多条隧道）；回车跳过稍后用 /connect' 'Yellow'
+        $text = Read-Host '连接串'
+    }
+    if (-not [string]::IsNullOrWhiteSpace($text)) {
+        if ($Token -and $text -notmatch '#') { $text = "$text#$Token" }
+        $connected = Connect-Holo $text $ConnectTimeout
+        if ($connected -and -not (Confirm-HoloToken)) { $st.Server = ''; Write-Holo '   Token 不对：到 Kaggle Cell 4 复制最新的整行连接串，输入 /connect <连接串>' 'Yellow' }
+        elseif (-not $connected) { Write-Holo "`n❌ 连不上 Kaggle。仍可进入提示符：检查 Kaggle 后输入 /connect <新的连接串> 重试。" 'Red' }
+    }
+
+    if ($Diag) { if ($st.Urls.Count -gt 0) { Test-HoloNetwork $st.Urls[0] }; return }
+    if ($Test -or $Bench) {
+        if (-not $st.Server) { return }
+        Invoke-HoloSelfTest -Full:$Bench
+        return
+    }
+    if (-not [string]::IsNullOrWhiteSpace($Goal)) { Invoke-HoloGoal $Goal; return }
+    Start-HoloRepl
+}
+
+Start-Holo @PSBoundParameters
