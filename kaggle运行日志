@@ -1,1 +1,84 @@
+GPU: Tesla T4, 15360 MiB | Tesla T4, 15360 MiB
+  ✔ pip-core 0s
+  ✔ pip-extra 33s
+  ✔ apt 33s
+  ✔ cloudflared 33s
+  ✔ fla(opt) 33s
+⬇️  后台预下载 Hcompany/Holo-3.1-9B（不阻塞，Cell 2 会等待它完成）
+Download complete: 
+ 16.2GB, 50.3MB/s  
+Reconstruction complete: 100%
+ 18.8GB / 18.8GB,  452MB/s  
+Fetching 16 files: 100%
+ 16/16 [01:35<00:00, 11.81s/it]
+Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+transformers 5.20.2 | torch 2.11.0+cu130 | cuda 13.0
+✅ Xvfb
+✅ xdotool
+✅ xdpyinfo
+✅ cloudflared
+✅ ssh(pinggy 备用隧道)
+✅ chromium
+✅ Cell 1 完成（164s）
+GPU x2: ['Tesla T4 14.6GiB', 'Tesla T4 14.6GiB']
+⏳ 加载 Hcompany/Holo-3.1-9B  量化=fp16 ...
+Loading weights: 100%
+ 760/760 [00:47<00:00, 63.53it/s]
+   加载完成 49s；显存占用: ['8.0GiB', '9.5GiB']
+[transformers] `causal_conv1d_fn` is falling back to its reference PyTorch implementation because `causal_conv1d` is not installed. This is correct but much slower; install `causal_conv1d` for the optimized kernel.
+[transformers] `chunk_gated_delta_rule` is falling back to its reference PyTorch implementation because `flash-linear-attention` is not installed. This is correct but much slower; install `flash-linear-attention` for the optimized kernel.
+[transformers] `causal_conv1d_update` is falling back to its reference PyTorch implementation because `causal_conv1d` is not installed. This is correct but much slower; install `causal_conv1d` for the optimized kernel.
+[transformers] `fused_recurrent_gated_delta_rule` is falling back to its reference PyTorch implementation because `flash-linear-attention` is not installed. This is correct but much slower; install `flash-linear-attention` for the optimized kernel.
+   自检：模型输出 '{"x":752,"y":722}' → (752, 722)（期望约 (750, 722)）✅  8.6s
+   预热完成：首次完整决策 8450 ms（之后每步更快）
+   第二次决策 8935 ms ← 这才是稳态单步延迟
+✅ Cell 2 完成：Hcompany/Holo-3.1-9B | 量化=fp16 | 图像最长边=1024 | EOS=[248044, 248046]
+✅ Cell 3 完成：常驻 Worker + BrowserEnv(Playwright) + DesktopEnv(pyautogui) + 自适应稳定等待
+✅ 本地 API 已启动 :8000（协议 v3）
+[tunnel cloudflared] ✅ 可用 https://optics-illustrations-maple-eva.trycloudflare.com
 
+════════════════════════════════════════════════════════════════
+🎉 连接串（粘贴到 PowerShell 的 -Connect / 或网页「快速开始」/「浏览器模拟器」）：
+
+   https://optics-illustrations-maple-eva.trycloudflare.com#ESGHA9vJk3qb
+
+   · https://optics-illustrations-maple-eva.trycloudflare.com
+   TOKEN: ESGHA9vJk3qb
+   （多条地址用 | 分隔，客户端会逐条尝试；任何一条能通就行）
+════════════════════════════════════════════════════════════════
+
+
+════════════════════════════════════════════════════════════════
+🎉 连接串（粘贴到 PowerShell 的 -Connect / 或网页「快速开始」/「浏览器模拟器」）：
+
+   https://optics-illustrations-maple-eva.trycloudflare.com#ESGHA9vJk3qb
+
+   · https://optics-illustrations-maple-eva.trycloudflare.com
+   TOKEN: ESGHA9vJk3qb
+   （多条地址用 | 分隔，客户端会逐条尝试；任何一条能通就行）
+════════════════════════════════════════════════════════════════
+
+🧪 自检任务（浏览器模式，内置 /demo 页面）...
+[task 65be33af] ▶ browser | In the page, click the name input box, type Holo, click the blue Submit button, then call answer with the green greeting text shown on the page.
+[task 65be33af] 环境就绪 2910 ms
+[task 65be33af] step 1: click(element="name input box", at=(350,320)) | 变化 | {'policy_ms': 9079, 'ground_ms': 0, 'total_ms': 9079, 'act': 14, 'settle': 287}
+[task 65be33af] step 2: type(text="Holo") | 变化 | {'policy_ms': 7529, 'ground_ms': 0, 'total_ms': 7529, 'act': 13, 'settle': 302}
+[task 65be33af] step 3: click(element="blue Submit button", at=(565,326)) | 变化 | {'policy_ms': 18730, 'ground_ms': 0, 'total_ms': 18730, 'act': 14, 'settle': 294}
+[task 65be33af] ✅ 完成 answer='你好, Holo! Hello, Holo!'
+[task 65be33af] ■ done 
+🧪 自检结果：done | answer='你好, Holo! Hello, Holo!' | 步数=4 | 平均每步 24028 ms | 
+   ✅ 链路已跑通
+🟢 服务在线中（保持本 Cell 运行；停止请点 ■ Interrupt）
+[tunnel pinggy] 超时未获得地址，重建
+[step 45235b78fa] answer {'content': 'A browser has been opened. The current browser window shows multiple tabs including DeepSeek, Workers, and Arena AI, with the active tab displaying a PowerShell script in Holo Studio. The browser is successfully running and displaying web content.'} | {'policy_ms': 10773, 'ground_ms': 0, 'total_ms': 10774}
+[step fa82aeda5f] click {'element': 'Windows 搜索栏', 'x': 362, 'y': 979} | {'policy_ms': 9294, 'ground_ms': 0, 'total_ms': 9294}
+[step d14ec289db] type {'text': 'notepad', 'press_enter': False} | {'policy_ms': 7622, 'ground_ms': 0, 'total_ms': 7622}
+[step 056b70f253] click {'element': 'Open button for Notepad', 'x': 595, 'y': 403} | {'policy_ms': 9121, 'ground_ms': 0, 'total_ms': 9121}
+[step 687b09a06e] type {'text': 'hi', 'press_enter': False} | {'policy_ms': 7515, 'ground_ms': 0, 'total_ms': 7515}
+[tunnel pinggy] 超时未获得地址，重建
+[step 04b9a6c0af] type {'press_enter': False, 'text': '你好'} | {'policy_ms': 7553, 'ground_ms': 0, 'total_ms': 7553}
+[step c5f6009338] click {'element': 'File menu in Notepad', 'x': 445, 'y': 35} | {'policy_ms': 9027, 'ground_ms': 0, 'total_ms': 9027}
+[step 892ae704f4] click {'element': 'File menu in Notepad', 'x': 445, 'y': 35} | {'policy_ms': 9115, 'ground_ms': 0, 'total_ms': 9115}
+[step f734cd162a] click {'element': 'File menu in Notepad', 'x': 445, 'y': 35} | {'policy_ms': 9119, 'ground_ms': 0, 'total_ms': 9119}
+[step bdc187a1b1] click {'element': 'File menu in Notepad', 'x': 445, 'y': 35} | {'policy_ms': 9197, 'ground_ms': 0, 'total_ms': 9197}
+[step ff6eca9aff] click {'element': 'File menu in Notepad at top-left', 'x': 445, 'y': 35} | {'policy_ms': 9470, 'ground_ms': 0, 'total_ms': 9471}
