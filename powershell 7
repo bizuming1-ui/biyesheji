@@ -1,7 +1,7 @@
 #Requires -Version 7.0
 <#
 .SYNOPSIS
-  Holo PC Agent v3 —— 用 PowerShell 7 把【本机 Windows 电脑】交给 Kaggle 上的 Holo3.1 模型操控（毫秒级本地链路）。
+  Holo PC Agent v3.1 —— 用 PowerShell 7 把【本机 Windows 电脑】交给 Kaggle 上的 Holo3.1 模型操控（毫秒级本地链路）。
 .DESCRIPTION
   循环： 截屏(GDI) → POST /step?wait=25（一次往返）→ 模型返回动作 → SendInput 执行 → 自适应等待画面稳定 → 下一步。
   v3 相对 v2 的提速：
@@ -10,6 +10,8 @@
     · 指纹/差异/稳定检测在编译后的 C# 内完成；文本一次 SendInput 批量发送
     · HttpClient 长连接 + 服务端长轮询（不再 900ms 睡眠轮询、不再每次重新握手）
     · C# 编译结果缓存成 DLL（第二次启动省 ~1s）
+  v3.1 修复：① 粘贴进控制台运行时缺少连接串不再直接报错退出，改为交互询问 ② DPI 感知改用 PerMonitorV2（回退 SetProcessDPIAware）
+          ③ 连接串自动去掉引号/空白/不可见字符 ④ 启动时检测管理员窗口权限提示 ⑤ 隧道断开（HTTP 530）给出明确提示
   安全： ① 开始前倒计时  ② 鼠标甩到屏幕左上角 = 立即中止  ③ 按住 Esc = 中止  ④ -Confirm 每步确认
          ⑤ 疑似危险命令（format / rm -rf / shutdown …）强制二次确认
 .EXAMPLE
@@ -41,9 +43,16 @@ $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
 # ───────────────────────── 连接参数 ─────────────────────────
 if (-not [string]::IsNullOrWhiteSpace($Connect)) { $Server = $Connect }
+if ([string]::IsNullOrWhiteSpace($Server)) {
+    # 修复：整段脚本被「粘贴进控制台」运行时没有 -Connect，旧版直接 throw；现在改为询问
+    Write-Host "未提供连接串。请粘贴 Kaggle Cell 4 打印的那一行（形如 https://xxx.trycloudflare.com#TOKEN）" -ForegroundColor Yellow
+    $Server = Read-Host "连接串"
+}
 if ([string]::IsNullOrWhiteSpace($Server)) { throw "请用 -Connect 'https://xxx.trycloudflare.com#TOKEN'（Kaggle Cell 4 打印的那一行）" }
-$Server = $Server.Trim().TrimEnd('/')
+$Server = ($Server -replace '[\u200B-\u200D\uFEFF"'']', '').Trim().TrimEnd('/')            # 去掉引号、零宽字符
 if ($Server -match '#') { $parts = $Server -split '#', 2; $Server = $parts[0].TrimEnd('/'); $Token = $parts[1].Trim() }
+if ($Server -notmatch '^https?://') { $Server = "https://$Server" }
+if ([string]::IsNullOrWhiteSpace($Token)) { $Token = Read-Host "缺少 Token（连接串里 # 后面的部分）" }
 if ([string]::IsNullOrWhiteSpace($Token)) { throw "缺少 Token：连接串里 # 后面的部分，或用 -Token 传入" }
 
 # ───────────────────────── 原生层（C#）：DPI / 输入 / GDI 截屏 / 稳定检测 ─────────────────────────
@@ -56,6 +65,7 @@ using System.Threading;
 
 public static class HoloWin {
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);
     [DllImport("user32.dll")] public static extern int GetSystemMetrics(int n);
     [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT p);
     [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vk);
@@ -86,7 +96,11 @@ public static class HoloWin {
     public static int LastElapsed;
     public const int PW = 64, PH = 36;                       // 变化检测指纹尺寸
 
-    public static void Init() { SetProcessDPIAware(); SW = GetSystemMetrics(0); SH = GetSystemMetrics(1); }
+    public static void Init() {
+        try { if (!SetProcessDpiAwarenessContext(new IntPtr(-4))) SetProcessDPIAware(); }   // PerMonitorV2；老系统回退
+        catch (EntryPointNotFoundException) { SetProcessDPIAware(); }
+        SW = GetSystemMetrics(0); SH = GetSystemMetrics(1);
+    }
 
     // ───── GDI 截屏：HALFTONE 直接缩放到 w×h，返回自上而下的 BGRA（w*h*4）─────
     public static byte[] Grab(int w, int h) {
@@ -268,7 +282,8 @@ function Invoke-Holo {
             $code = [int]$resp.StatusCode
             if ($code -ge 200 -and $code -lt 300) { return ($txt | ConvertFrom-Json -Depth 20) }
             $err = "HTTP $code $($txt.Substring(0, [Math]::Min(160, $txt.Length)))"
-            if ($code -in 400, 401, 403, 404, 409, 422) { $fatal = $err }      # 业务错误不重试
+            if ($code -in 400, 401, 403, 404, 409, 422) { $fatal = $err }
+            elseif ($code -eq 530 -or $code -eq 1033) { $err = "隧道已断开（HTTP $code）：Kaggle 那边的 Cell 4 还在运行吗？" }      # 业务错误不重试
         }
         catch { $err = $_.Exception.Message.Split("`n")[0] }
         finally { $req.Dispose(); $cts.Dispose() }
@@ -358,7 +373,7 @@ function Format-Action($name, $a) {
 }
 
 # ───────────────────────── 连接自检 ─────────────────────────
-function Test-Connection-Holo {
+function Test-HoloConnection {
     Write-Host "▶ 连接 $Server ..." -ForegroundColor Cyan
     $t0 = [Diagnostics.Stopwatch]::StartNew()
     $h = Invoke-Holo GET '/health' $null 20
@@ -369,7 +384,10 @@ function Test-Connection-Holo {
     catch { throw "Token 不正确或服务拒绝访问：$($_.Exception.Message)" }
 }
 
-Test-Connection-Holo
+Test-HoloConnection
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if ($isAdmin) { Write-Host "  ℹ 当前是管理员 PowerShell：可操作管理员窗口。若目标是普通窗口且点击无效，请改用普通权限窗口。" -ForegroundColor DarkGray }
+else { Write-Host "  ℹ 当前是普通权限：无法向「以管理员运行」的窗口发送输入（UIPI 限制）。" -ForegroundColor DarkGray }
 Write-Host "  🖥  主显示器 ${SW}x${SH} 物理像素；上传截图 ${script:TW}x${script:TH} JPEG q$Quality" -ForegroundColor Gray
 
 if ($Test -or $Bench) {
