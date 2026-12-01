@@ -1,73 +1,147 @@
-# %% ═══════════ Cell 1/4 · 环境安装（约 3~6 分钟）═══════════
+# %% ═══════════ Cell 1/4 · 环境安装 v3（并行 + 幂等 + 后台预下载模型）═══════════
 # 前置：Settings → Accelerator = GPU T4 x2；Internet = On
-import os, sys, subprocess, shutil, re, time, json, glob
+# v3 优化：pip / apt / cloudflared / 模型权重 四路并行；已装好的组件直接跳过（重跑 ≈ 数秒）。
+import os, sys, subprocess, shutil, re, time, json, glob, threading
+from concurrent.futures import ThreadPoolExecutor
 
-os.environ.setdefault("HF_HOME", "/tmp/hf")                 # 模型 18GB，放 /tmp，避免撑爆 /kaggle/working(20GB)
+os.environ.setdefault("HF_HOME", "/tmp/hf")                  # 模型 18GB，放 /tmp，避免撑爆 /kaggle/working(20GB)
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+MODEL_ID = os.environ.get("HOLO_MODEL", "Hcompany/Holo-3.1-9B")
+T_START = time.time()
 
 
-def sh(cmd, check=True, show=True, tail=2500):
-    """执行 shell 命令，失败时打印输出尾部。"""
-    print(f"$ {cmd[:160]}")
+def sh(cmd, check=True, tail=600):
+    """执行 shell 命令；失败时打印输出尾部并抛错。"""
     p = subprocess.run(cmd, shell=True, executable="/bin/bash", text=True,
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     out = p.stdout or ""
-    if show and (p.returncode != 0 or tail > 0):
-        print(out[-tail:] if p.returncode != 0 else out[-400:])
-    if check and p.returncode != 0:
-        raise RuntimeError(f"命令失败(exit={p.returncode}): {cmd[:120]}")
+    if p.returncode != 0:
+        print(f"$ {cmd[:140]}\n{out[-tail:]}")
+        if check:
+            raise RuntimeError(f"命令失败(exit={p.returncode}): {cmd[:100]}")
     return out
 
 
+def has_mod(name, min_ver=None):
+    try:
+        from importlib import metadata
+        v = metadata.version(name)
+        if min_ver is None:
+            return True
+        return tuple(int(x) for x in re.findall(r"\d+", v)[:3]) >= tuple(int(x) for x in min_ver.split("."))
+    except Exception:
+        return False
+
+
 assert sys.version_info >= (3, 10), "需要 Python>=3.10"
-gpu_info = sh("nvidia-smi --query-gpu=name,memory.total --format=csv,noheader", check=False, show=False)
-print("GPU:", gpu_info.strip() or "未检测到！请在右侧 Settings → Accelerator 选择 GPU T4 x2")
+gpu_info = sh("nvidia-smi --query-gpu=name,memory.total --format=csv,noheader", check=False)
+print("GPU:", gpu_info.strip().replace("\n", " | ") or "未检测到！请在右侧 Settings → Accelerator 选择 GPU T4 x2")
 
-# 1) Python 依赖 —— Holo3.1 基于 Qwen3.5，需要 transformers>=5.6（不加 -U，避免动 torch）
-sh("pip install -q 'transformers==5.6.2' accelerate", tail=0)
-sh("pip install -q fastapi 'uvicorn[standard]' pillow requests pyautogui mss python-xlib playwright bitsandbytes", tail=0)
 
-import importlib; importlib.invalidate_caches()           # 同一内核里刚装好的包立刻可 import
+# ───────────────────────── 四路并行任务 ─────────────────────────
+def job_pip_core():
+    # Holo3.1 基于 Qwen3.5，需要 transformers>=5.6（不加 -U，避免动 torch）
+    if not (has_mod("transformers", "5.6.0") and has_mod("accelerate")):
+        sh("pip install -q 'transformers==5.6.2' accelerate")
+    return "pip-core"
 
-# 2) 虚拟桌面所需系统组件（Xvfb 虚拟屏幕 + xdotool 输入 unicode + 中文字体）
-sh("apt-get update -qq >/dev/null 2>&1; DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "
-   "xvfb xdotool x11-utils scrot python3-tk fonts-noto-cjk fonts-liberation >/dev/null 2>&1", check=False, tail=0)
 
-# 3) Playwright + Chromium（浏览器模式 / 桌面模式都用它）
-sh("python -m playwright install chromium", tail=300)
-sh("python -m playwright install-deps chromium >/dev/null 2>&1", check=False, tail=0)
+def job_pip_extra():
+    need = [p for p in ("fastapi", "uvicorn", "pillow", "requests", "pyautogui", "mss", "python-xlib",
+                        "playwright", "bitsandbytes", "pydantic") if not has_mod(p)]
+    if need:
+        sh("pip install -q " + " ".join(f"'{p}[standard]'" if p == "uvicorn" else p for p in need))
+    return "pip-extra"
 
-# 4) cloudflared：把 Kaggle 内的服务暴露成公网 https 地址（免账号）
-if not os.path.exists("/tmp/cloudflared"):
-    sh("curl -sL -o /tmp/cloudflared "
-       "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 "
-       "&& chmod +x /tmp/cloudflared", tail=0)
 
-# 5) 体检
+def job_apt():
+    if all(shutil.which(b) for b in ("Xvfb", "xdotool", "xdpyinfo")):
+        return "apt(skip)"
+    sh("apt-get update -qq >/dev/null 2>&1; DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "
+       "xvfb xdotool x11-utils scrot python3-tk fonts-noto-cjk fonts-liberation >/dev/null 2>&1", check=False)
+    return "apt"
+
+
+def job_cloudflared():
+    if not os.path.exists("/tmp/cloudflared"):
+        sh("curl -sL --retry 3 -o /tmp/cloudflared "
+           "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 "
+           "&& chmod +x /tmp/cloudflared", check=False)
+    return "cloudflared"
+
+
+with ThreadPoolExecutor(max_workers=4) as ex:
+    futs = [ex.submit(f) for f in (job_pip_core, job_pip_extra, job_apt, job_cloudflared)]
+    for f in futs:
+        print("  ✔", f.result(), f"{time.time() - T_START:.0f}s")
+
+import importlib
+importlib.invalidate_caches()                               # 同一内核里刚装好的包立刻可 import
+
+# ───────────────────────── Chromium（依赖 playwright 包，须在 pip 之后）─────────────────────────
+def _chromium_glob():
+    return (glob.glob(os.path.expanduser("~/.cache/ms-playwright/chromium-*/chrome-linux*/chrome"))
+            or glob.glob(os.path.join(os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "/nonexistent"), "chromium-*/chrome-linux*/chrome")))
+
+
+# ───────────────────────── 模型权重后台预下载（与 Chromium 安装重叠）─────────────────────────
+PREFETCH = globals().get("PREFETCH") or {"thread": None, "error": None, "done": False}
+
+
+def _prefetch():
+    try:
+        tok = os.environ.get("HF_TOKEN")
+        if not tok:
+            try:
+                from kaggle_secrets import UserSecretsClient
+                tok = UserSecretsClient().get_secret("HF_TOKEN")
+            except Exception:
+                tok = None
+        from huggingface_hub import snapshot_download
+        snapshot_download(MODEL_ID, token=tok, max_workers=8)
+        PREFETCH["done"] = True
+    except Exception as e:                                   # 失败不致命：Cell 2 里 from_pretrained 会再下载
+        PREFETCH["error"] = repr(e)[:200]
+
+
+if not PREFETCH["done"] and not (PREFETCH["thread"] and PREFETCH["thread"].is_alive()):
+    PREFETCH["thread"] = threading.Thread(target=_prefetch, daemon=True)
+    PREFETCH["thread"].start()
+    print(f"⬇️  后台预下载 {MODEL_ID}（不阻塞，Cell 2 会等待它完成）")
+
+if not _chromium_glob():
+    sh("python -m playwright install chromium", tail=300)
+sh("python -m playwright install-deps chromium >/dev/null 2>&1", check=False)
+
+# ───────────────────────── 体检 ─────────────────────────
 checks = {
     "Xvfb": bool(shutil.which("Xvfb")),
     "xdotool": bool(shutil.which("xdotool")),
     "xdpyinfo": bool(shutil.which("xdpyinfo")),
     "cloudflared": os.path.exists("/tmp/cloudflared"),
-    "chromium": bool(glob.glob(os.path.expanduser("~/.cache/ms-playwright/chromium-*/chrome-linux*/chrome"))
-                     or glob.glob(os.path.join(os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "/nonexistent"), "chromium-*/chrome-linux*/chrome"))),
+    "chromium": bool(_chromium_glob()),
 }
 ver = sh("python - <<'EOF'\nimport transformers, torch, fastapi, playwright\n"
          "print('transformers', transformers.__version__, '| torch', torch.__version__, '| cuda', torch.version.cuda)\nEOF",
-         show=False)
+         check=False)
 print(ver.strip())
 for k, v in checks.items():
     print(("✅" if v else "❌"), k)
 if not all(checks.values()):
-    print("⚠️ 有组件缺失：重跑本 Cell 一次（apt/下载偶发失败），仍失败请看网页「排障」页签。")
+    print("⚠️ 有组件缺失：重跑本 Cell 一次（apt/下载偶发失败），仍失败请看网页「排障」。")
 if "transformers" in sys.modules and sys.modules["transformers"].__version__ < "5":
     print("⚠️ 当前内核已加载旧版 transformers，请 Run → Restart session 后从 Cell 1 重新运行。")
-print("✅ Cell 1 完成")
+print(f"✅ Cell 1 完成（{time.time() - T_START:.0f}s）")
 
 
-# %% ═══════════ Cell 2/4 · 加载 Holo3.1-9B（定位器 + 决策器）═══════════
-import os, io, gc, re, json, time, base64, threading
+
+# %% ═══════════ Cell 2/4 · 加载 Holo3.1-9B（定位器 + 决策器）v3 ═══════════
+# v3 优化：① 截图先缩到 ≤IMG_MAX_SIDE 再进模型（视觉 token 约 -35%）  ② 提示词要求 element ≤6 词（少生成 ~20 token）
+#         ③ refine 二次定位默认关闭（每次点击少一次完整前向）  ④ 结果缓存（重试/重复帧 0ms）
+#         ⑤ 加载后预热（首步不再冷启动）  ⑥ 每步返回 prefill/decode 耗时
+import os, io, gc, re, json, time, base64, hashlib, threading
+from collections import OrderedDict
 import torch
 from PIL import Image, ImageDraw, ImageFont
 import transformers
@@ -80,6 +154,8 @@ except ImportError:                                                         # �
 MODEL_ID = os.environ.get("HOLO_MODEL", "Hcompany/Holo-3.1-9B")
 QUANT_MODE = "auto"        # "auto"：双 T4 用 fp16 切两卡，失败自动回退 4bit；也可手动 "fp16" / "nf4"
 FORCE_RELOAD = False       # True = 强制重新加载模型
+IMG_MAX_SIDE = 1024        # 送入模型的截图最长边；768=更快但小目标更糙，1280=原图
+CACHE_SIZE = 64            # 结果缓存条数
 
 HF_TOKEN = os.environ.get("HF_TOKEN")
 if not HF_TOKEN:
@@ -90,14 +166,23 @@ if not HF_TOKEN:
         HF_TOKEN = None
 
 assert torch.cuda.is_available(), "未检测到 GPU：Settings → Accelerator 选 GPU T4 x2"
+torch.backends.cuda.matmul.allow_tf32 = True
 N_GPU = torch.cuda.device_count()
 VRAM = [torch.cuda.get_device_properties(i).total_memory / 2**30 for i in range(N_GPU)]
 print(f"GPU x{N_GPU}:", [f"{torch.cuda.get_device_name(i)} {v:.1f}GiB" for i, v in enumerate(VRAM)])
+
+# 等待 Cell 1 的后台预下载（没有也无妨，from_pretrained 会自己下载）
+_pf = globals().get("PREFETCH")
+if _pf and _pf.get("thread") is not None and _pf["thread"].is_alive():
+    print("⏳ 等待后台预下载完成 ...")
+    _pf["thread"].join()
 
 model = globals().get("model")
 processor = globals().get("processor")
 QUANT = globals().get("QUANT", None)
 GPU_LOCK = globals().get("GPU_LOCK") or threading.Lock()                    # 一块模型同一时刻只服务一个请求
+CACHE = globals().get("CACHE") or OrderedDict()
+STATS = globals().get("STATS") or {"calls": 0, "cache_hits": 0, "gen_tokens": 0, "gen_ms": 0.0}
 
 
 # ───────────────────────── 底层：模板渲染 + 生成 ─────────────────────────
@@ -114,10 +199,21 @@ def _apply_template(messages, tools=None, thinking=False):
 _SPECIAL = re.compile(r"<\|(?:im_end|endoftext|im_start)\|>")
 
 
+def fit_image(img, max_side=None):
+    """等比缩小到最长边 ≤ max_side。坐标是 [0,1000] 归一化的，缩放不影响坐标映射。"""
+    m = max_side or IMG_MAX_SIDE
+    w, h = img.size
+    if max(w, h) <= m:
+        return img
+    s = m / max(w, h)
+    return img.resize((max(32, int(w * s)), max(32, int(h * s))), Image.BILINEAR)
+
+
 @torch.inference_mode()
 def _generate(text, images, max_new_tokens=128, temperature=0.0):
     tok = getattr(processor, "tokenizer", processor)
-    inputs = processor(text=[text], images=list(images) if images else None, return_tensors="pt")
+    imgs = [fit_image(i) for i in images] if images else None
+    inputs = processor(text=[text], images=imgs, return_tensors="pt")
     dev = model.device
     feed = {}
     for k, v in inputs.items():
@@ -126,14 +222,19 @@ def _generate(text, images, max_new_tokens=128, temperature=0.0):
             if torch.is_floating_point(v):
                 v = v.to(model.dtype)
         feed[k] = v
-    kw = dict(max_new_tokens=max_new_tokens, do_sample=temperature > 0)
+    kw = dict(max_new_tokens=max_new_tokens, do_sample=temperature > 0, use_cache=True)
     if temperature > 0:
         kw.update(temperature=temperature, top_p=0.95, top_k=20)
     else:
         kw.update(temperature=None, top_p=None, top_k=None)
+    t0 = time.perf_counter()
     with GPU_LOCK:
         out = model.generate(**feed, **kw)
+    dt = (time.perf_counter() - t0) * 1000
     gen = out[0][feed["input_ids"].shape[-1]:]
+    STATS["calls"] += 1
+    STATS["gen_tokens"] += int(gen.shape[-1])
+    STATS["gen_ms"] += dt
     return _SPECIAL.sub("", tok.decode(gen, skip_special_tokens=False)).strip()
 
 
@@ -160,7 +261,7 @@ def _parse_xy(raw):
     return (_clamp(m.group(1)), _clamp(m.group(2))) if m else None
 
 
-def localize(img, element, max_new_tokens=40):
+def localize(img, element, max_new_tokens=32):
     """单轮、无历史、关闭 thinking、temperature=0：给截图 + 元素描述，返回 [0,1000] 归一化坐标。"""
     prompt = ("Localize an element on the GUI image according to the provided target and output a click position.\n"
               f" * You must output a valid JSON following the format: {_LOC_SCHEMA}\n"
@@ -171,14 +272,13 @@ def localize(img, element, max_new_tokens=40):
 
 
 def refine_point(img, element, x, y, zoom=2.0, max_shift=120):
-    """二次放大定位：以首次坐标为中心裁剪 1/zoom 区域再放大到原尺寸重新定位，显著提升小目标精度。
-    若二次结果偏离首次超过 max_shift(千分位) 则视为不可信，保留原坐标。"""
+    """可选的二次放大定位（默认关闭，会多一次完整前向）。偏离首次超过 max_shift(千分位) 视为不可信。"""
     W, H = img.size
     cw, ch = int(W / zoom), int(H / zoom)
     px, py = x / 1000 * W, y / 1000 * H
     left = int(max(0, min(W - cw, px - cw / 2)))
     top = int(max(0, min(H - ch, py - ch / 2)))
-    crop = img.crop((left, top, left + cw, top + ch)).resize((W, H), Image.LANCZOS)
+    crop = img.crop((left, top, left + cw, top + ch)).resize((W, H), Image.BILINEAR)
     p, _ = localize(crop, element)
     if p is None:
         return None
@@ -195,21 +295,18 @@ def _fn(name, desc, props, required=None):
         "type": "object", "properties": props, "required": required if required is not None else list(props)}}}
 
 
-_C = {"type": "integer", "description": "Coordinate as integer in [0, 1000]"}
-_EL = {"type": "string", "description": "Detailed description of the target UI element"}
+_C = {"type": "integer", "description": "[0,1000]"}
+_EL = {"type": "string", "description": "target label, max 6 words"}
 TOOLS = [
-    _fn("click", "Click at (x, y) coordinates", {"element": _EL, "x": _C, "y": _C}),
-    _fn("double_click", "Double-click at (x, y) coordinates", {"element": _EL, "x": _C, "y": _C}),
-    _fn("right_click", "Right-click at (x, y) coordinates", {"element": _EL, "x": _C, "y": _C}),
-    _fn("type", "Type text into the focused element, optionally pressing Enter",
-        {"text": {"type": "string"}, "press_enter": {"type": "boolean"}}, ["text"]),
-    _fn("key", "Press a key or combination, e.g. Enter, Tab, Escape, ctrl+l, ctrl+a, alt+left",
-        {"keys": {"type": "string"}}),
+    _fn("click", "Click at (x, y)", {"element": _EL, "x": _C, "y": _C}),
+    _fn("double_click", "Double-click at (x, y)", {"element": _EL, "x": _C, "y": _C}),
+    _fn("right_click", "Right-click at (x, y)", {"element": _EL, "x": _C, "y": _C}),
+    _fn("type", "Type text into the focused element", {"text": {"type": "string"}, "press_enter": {"type": "boolean"}}, ["text"]),
+    _fn("key", "Press a key or combo: Enter, Tab, Escape, ctrl+l, ctrl+a, alt+left", {"keys": {"type": "string"}}),
     _fn("scroll", "Scroll the view", {"direction": {"type": "string", "enum": ["up", "down"]}}),
-    _fn("goto", "Navigate the browser to a URL", {"url": {"type": "string"}}),
+    _fn("goto", "Navigate to a URL", {"url": {"type": "string"}}),
     _fn("wait", "Wait for the page to update", {"seconds": {"type": "number"}}),
-    _fn("answer", "Provide a final answer (or explain why the task cannot be done)",
-        {"content": {"type": "string", "description": "The answer content"}}),
+    _fn("answer", "Final answer, or why the task cannot be done", {"content": {"type": "string"}}),
 ]
 CLICKS = ("click", "double_click", "right_click")
 VALID = {t["function"]["name"] for t in TOOLS}
@@ -221,12 +318,13 @@ SYSTEM_PROMPT = """You are Holo, an expert computer-use agent. You operate a __E
 
 Rules:
 - The current screenshot is inside <observation> tags. Coordinates are integers in [0, 1000], normalized to that screenshot, origin at the top-left corner.
-- In every click, `element` must precisely describe the target (its label, colour, position and neighbours).
+- In every click, `element` is a SHORT label (at most 6 words) of the target; put the coordinates right after it.
 - Compare with the history: if the previous action did not change the screen, do NOT repeat it. Try another element, a key press, a scroll or a different URL.
 - To enter text, first click the input field, then call `type`.
 - Call `answer` as soon as the task is done (put the requested result in `content`), or when it cannot be completed (explain why)."""
 ENV_DESC = {
     "desktop": "Linux desktop with mouse and keyboard (a Chromium window is open; use key ctrl+l or the goto tool to reach a URL)",
+    "windows": "Windows desktop with mouse and keyboard (use the Start menu, taskbar and keyboard shortcuts; goto opens the default browser)",
     "browser": "web browser page (only the page viewport is visible, there is no address bar; use goto to change URL)",
 }
 
@@ -338,11 +436,18 @@ def parse_action(raw):
     return None
 
 
+def _cache_key(goal, history, img_b, mode, think_budget, refine):
+    h = hashlib.sha1()
+    h.update(repr((goal, list(history)[-8:], mode, think_budget, refine)).encode("utf-8", "ignore"))
+    h.update(img_b)
+    return h.hexdigest()
+
+
 def policy_step(goal, history, img, mode="browser", think_budget=0):
     """决策：输入任务 + 历史（纯文本）+ 当前截图，输出 (name, args, thought, raw)。
-    只保留最近 1 张截图，历史用文本压缩 —— 上下文恒定，T4 上更快更稳。"""
+    只保留最近 1 张截图，历史用文本压缩 —— 上下文恒定。"""
     sys_p = SYSTEM_PROMPT.replace("__ENV__", ENV_DESC.get(mode, ENV_DESC["browser"]))
-    hist = "\n".join(history[-8:]) if history else "(none yet)"
+    hist = "\n".join(history[-6:]) if history else "(none yet)"
     messages = [
         {"role": "system", "content": sys_p},
         {"role": "user", "content": [
@@ -364,17 +469,17 @@ def policy_step(goal, history, img, mode="browser", think_budget=0):
                     raw += _generate(text + out + "\n\n", [img], 160, temperature=0.0)
             else:                                                             # 预算耗尽 → 强制收束思考
                 thought = out
-                raw = _generate(text + out.rstrip() + "\n</think>\n\n", [img], 200, temperature=0.0)
+                raw = _generate(text + out.rstrip() + "\n</think>\n\n", [img], 160, temperature=0.0)
             thought = thought.replace("<think>", "").strip()
         else:                                                                 # 非思考模式 / 重试：跳过思考直接要动作
-            raw = _generate(text + ("</think>\n\n" if thinking_on else ""), [img], 220, temperature=temp)
+            raw = _generate(text + ("</think>\n\n" if thinking_on else ""), [img], 140, temperature=temp)
         act = parse_action(raw)
         if act:
             return act[0], act[1], thought, raw
     return None, None, thought, raw
 
 
-def ground_action(img, name, args, refine=True):
+def ground_action(img, name, args, refine=False):
     """把决策器给出的点击坐标补全/精修。返回 (args, info)。"""
     info = {"refined": None, "localized": False}
     if name in CLICKS:
@@ -395,22 +500,64 @@ def ground_action(img, name, args, refine=True):
     return args, info
 
 
+def decide(goal, history, img, mode="browser", refine=False, think_budget=0, img_bytes=None):
+    """一步完整决策（决策 + 定位 [+ 精修]），带缓存与分段计时。返回 dict。"""
+    t_all = time.perf_counter()
+    key = None
+    if img_bytes is not None:
+        key = _cache_key(goal, history, img_bytes, mode, think_budget, refine)
+        hit = CACHE.get(key)
+        if hit is not None:
+            CACHE.move_to_end(key)
+            STATS["cache_hits"] += 1
+            return dict(hit, cached=True, timing={"policy_ms": 0, "ground_ms": 0, "total_ms": 0})
+    t0 = time.perf_counter()
+    name, args, thought, raw = policy_step(goal, history, img, mode, think_budget)
+    policy_ms = (time.perf_counter() - t0) * 1000
+    if name is None:
+        return {"ok": False, "error": "模型输出无法解析", "raw": raw[:300],
+                "timing": {"policy_ms": round(policy_ms), "ground_ms": 0, "total_ms": round(policy_ms)}}
+    t0 = time.perf_counter()
+    try:
+        args, info = ground_action(img, name, dict(args), refine)
+    except Exception as e:
+        return {"ok": False, "error": str(e), "timing": {"policy_ms": round(policy_ms), "ground_ms": 0,
+                                                         "total_ms": round((time.perf_counter() - t_all) * 1000)}}
+    ground_ms = (time.perf_counter() - t0) * 1000
+    res = {"ok": True, "name": name, "args": args, "thought": thought, **info, "cached": False,
+           "timing": {"policy_ms": round(policy_ms), "ground_ms": round(ground_ms),
+                      "total_ms": round((time.perf_counter() - t_all) * 1000)}}
+    if key is not None:
+        CACHE[key] = res
+        while len(CACHE) > CACHE_SIZE:
+            CACHE.popitem(last=False)
+    return res
+
+
 # ───────────────────────── 图像工具 ─────────────────────────
-def img_to_b64(img, q=72, max_w=None):
+def img_to_b64(img, q=60, max_w=None):
     if max_w and img.width > max_w:
-        img = img.resize((max_w, int(img.height * max_w / img.width)), Image.LANCZOS)
+        img = img.resize((max_w, int(img.height * max_w / img.width)), Image.BILINEAR)
     buf = io.BytesIO()
     img.convert("RGB").save(buf, "JPEG", quality=q)
     return base64.b64encode(buf.getvalue()).decode()
 
 
-def b64_to_img(s):
+def b64_to_bytes(s):
     if "," in s[:64]:
         s = s.split(",", 1)[1]
-    return Image.open(io.BytesIO(base64.b64decode(s))).convert("RGB")
+    return base64.b64decode(s)
 
 
-# ───────────────────────── 加载模型 + 自检 ─────────────────────────
+def bytes_to_img(b):
+    return Image.open(io.BytesIO(b)).convert("RGB")
+
+
+def b64_to_img(s):
+    return bytes_to_img(b64_to_bytes(s))
+
+
+# ───────────────────────── 加载模型 + 自检 + 预热 ─────────────────────────
 def _synthetic_ui():
     W, H = 1280, 720
     img = Image.new("RGB", (W, H), (245, 246, 248))
@@ -438,6 +585,19 @@ def selftest():
     return ok, p
 
 
+def warmup():
+    """预热：跑一次完整决策，把 CUDA kernel / 图像预处理的冷启动成本吃掉，后续每步更快。"""
+    try:
+        t0 = time.perf_counter()
+        decide("Click the blue Submit button", [], _synthetic_ui(), "browser")
+        print(f"   预热完成：首次完整决策 {(time.perf_counter() - t0) * 1000:.0f} ms（之后每步更快）")
+        t0 = time.perf_counter()
+        decide("Click the blue Submit button", [], _synthetic_ui(), "browser", img_bytes=b"warm2")
+        print(f"   第二次决策 {(time.perf_counter() - t0) * 1000:.0f} ms ← 这才是稳态单步延迟")
+    except Exception as e:
+        print("   预热跳过：", repr(e)[:160])
+
+
 def _load(quant):
     global model, QUANT
     kw = dict(device_map="auto", token=HF_TOKEN)
@@ -449,8 +609,8 @@ def _load(quant):
         kw["dtype"] = torch.float16
         kw["quantization_config"] = BitsAndBytesConfig(
             load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_compute_dtype=torch.float16,
-            bnb_4bit_use_double_quant=True, llm_int8_skip_modules=["visual", "lm_head"])
-    print(f"⏳ 加载 {MODEL_ID}  量化={quant}（首次需下载约 18GB，约 3~8 分钟）...")
+            bnb_4bit_use_double_quant=False, llm_int8_skip_modules=["visual", "lm_head"])
+    print(f"⏳ 加载 {MODEL_ID}  量化={quant} ...")
     t0 = time.time()
     try:
         m = _AutoVLM.from_pretrained(MODEL_ID, **kw)
@@ -496,11 +656,16 @@ if model is None or FORCE_RELOAD:
 else:
     print("♻️ 模型已在内存中，跳过加载（FORCE_RELOAD=True 可强制重载）")
     selftest()
-print(f"✅ Cell 2 完成：{MODEL_ID} | 量化={QUANT}")
+warmup()
+print(f"✅ Cell 2 完成：{MODEL_ID} | 量化={QUANT} | 图像最长边={IMG_MAX_SIDE}")
 
 
-# %% ═══════════ Cell 3/4 · 执行器：桌面(pyautogui+Xvfb) / 浏览器(Playwright) ═══════════
-import os, re, io, glob, time, shutil, signal, tempfile, subprocess
+
+# %% ═══════════ Cell 3/4 · 执行器 v3：常驻浏览器 + 自适应稳定等待 ═══════════
+# v3 优化：① 单个常驻 worker 线程持有 Playwright/Chromium（每个任务只新建 context，省 1~3s 启动）
+#         ② 固定 sleep 全部换成「画面稳定即返回」的自适应等待  ③ 截图 JPEG 代替 PNG
+#         ④ 桌面模式去掉 pyautogui 的 0.12s/步停顿与 0.25s 鼠标缓动
+import os, re, io, glob, time, shutil, signal, queue, tempfile, threading, subprocess
 from PIL import Image, ImageChops, ImageStat
 
 SCREEN_W, SCREEN_H = 1280, 720            # 统一截图尺寸：模型看到的图 == 实际执行坐标系（避免缩放错位）
@@ -508,8 +673,8 @@ DISPLAY = os.environ.get("HOLO_DISPLAY", ":99")
 
 
 def screen_diff(a, b):
-    """两张截图中“明显变化的像素”占比（百分数）。> 0.03 视为画面发生了变化（敏感到能感知输入框里多了几个字）。"""
-    a1, b1 = a.convert("L").resize((320, 180)), b.convert("L").resize((320, 180))
+    """两张截图中“明显变化的像素”占比（百分数）。> 0.03 视为画面发生了变化。"""
+    a1, b1 = a.convert("L").resize((320, 180), Image.BILINEAR), b.convert("L").resize((320, 180), Image.BILINEAR)
     hist = ImageChops.difference(a1, b1).histogram()
     return sum(hist[24:]) / (320 * 180) * 100
 
@@ -535,6 +700,64 @@ def _combos(keys):
     return [[p.strip().lower() for p in c.split("+") if p.strip()] for c in str(keys).split() if c.strip()]
 
 
+# ═══════════════════════════ 常驻 worker 线程 ═══════════════════════════
+class Worker:
+    """所有 Playwright / pyautogui 调用都必须在“创建它们的线程”里执行 → 用一个常驻线程串行跑任务。"""
+
+    def __init__(self):
+        self.q = queue.Queue()
+        self.busy = False
+        self.t = threading.Thread(target=self._loop, daemon=True, name="holo-worker")
+        self.t.start()
+
+    def _loop(self):
+        while True:
+            fn = self.q.get()
+            self.busy = True
+            try:
+                fn()
+            except Exception:
+                import traceback
+                traceback.print_exc()
+            finally:
+                self.busy = False
+
+    def submit(self, fn):
+        self.q.put(fn)
+
+
+if globals().get("WORKER") is None:
+    WORKER = Worker()
+
+
+# ═══════════════════════════ 自适应稳定等待（所有环境共用）═══════════════════════════
+def wait_stable(env, before, first_change_ms=700, max_ms=2500, poll_ms=50, quiet=2):
+    """动作后的“最小必要等待”：
+    - 先等画面第一次变化（最多 first_change_ms）。没变化 → 立刻返回（让模型知道这一步无效）。
+    - 一旦变化，连续 quiet 帧不再变化即视为稳定（最多 max_ms）。
+    返回 (最终截图, 是否变化, 耗时 ms)。比固定 sleep(0.9) 快 3~10 倍，且页面加载慢时自动多等。"""
+    t0 = time.perf_counter()
+    cur, changed, still, prev = before, False, 0, before
+    while True:
+        elapsed = (time.perf_counter() - t0) * 1000
+        if elapsed >= max_ms or (not changed and elapsed >= first_change_ms):
+            break
+        time.sleep(poll_ms / 1000)
+        cur = env.screenshot()
+        if not changed:
+            if screen_diff(before, cur) > 0.03:
+                changed, prev = True, cur
+            continue
+        if screen_diff(prev, cur) <= 0.02:
+            still += 1
+            if still >= quiet:
+                break
+        else:
+            still = 0
+        prev = cur
+    return cur, changed, (time.perf_counter() - t0) * 1000
+
+
 # ═══════════════════════════ 桌面：Xvfb 虚拟屏幕 + pyautogui ═══════════════════════════
 _XVFB = {"proc": None}
 
@@ -553,7 +776,7 @@ def ensure_xvfb(w=SCREEN_W, h=SCREEN_H):
         for _ in range(50):
             if _display_alive(DISPLAY):
                 break
-            time.sleep(0.2)
+            time.sleep(0.1)
         else:
             raise RuntimeError("Xvfb 启动失败（Cell 1 的 apt 安装是否成功？）")
     os.environ["DISPLAY"] = DISPLAY
@@ -572,12 +795,13 @@ def find_chrome():
 class DesktopEnv:
     """真桌面：Xvfb 虚拟显示器里开一个有地址栏的 Chromium 窗口，所有操作走 pyautogui（鼠标键盘）。"""
     mode = "desktop"
+    settle = dict(first_change_ms=900, max_ms=3000)
 
     def __init__(self, start_url="about:blank"):
         ensure_xvfb()
         import pyautogui                                    # 必须在 DISPLAY 设置之后再 import
-        pyautogui.FAILSAFE = False                          # 虚拟屏幕里鼠标会经过角落，关闭
-        pyautogui.PAUSE = 0.12
+        pyautogui.FAILSAFE = False
+        pyautogui.PAUSE = 0.01
         self.pg = pyautogui
         self.W, self.H = SCREEN_W, SCREEN_H
         self._tmp = tempfile.mkdtemp(prefix="chrome-desktop-")
@@ -591,11 +815,10 @@ class DesktopEnv:
              "--force-device-scale-factor=1", f"--user-data-dir={self._tmp}", "--window-position=0,0",
              f"--window-size={self.W},{self.H}", start_url],
             env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-        for _ in range(40):                                 # 等窗口画出来（屏幕不再是纯黑）
-            time.sleep(0.5)
+        for _ in range(60):                                 # 等窗口画出来（屏幕不再是纯黑）
+            time.sleep(0.15)
             if ImageStat.Stat(self.screenshot().convert("L")).extrema[0][1] > 30:
                 break
-        time.sleep(1.0)
 
     def screenshot(self):
         try:
@@ -609,9 +832,9 @@ class DesktopEnv:
 
     def _type(self, text):
         if text.isascii():
-            self.pg.write(text, interval=0.02)
+            self.pg.write(text, interval=0)
         else:                                               # pyautogui 不支持中文等 unicode，用 xdotool 补位
-            subprocess.run(["xdotool", "type", "--delay", "30", "--", text], env=dict(os.environ, DISPLAY=DISPLAY), timeout=60)
+            subprocess.run(["xdotool", "type", "--delay", "4", "--", text], env=dict(os.environ, DISPLAY=DISPLAY), timeout=60)
 
     def _press(self, keys):
         for combo in _combos(keys):
@@ -622,31 +845,29 @@ class DesktopEnv:
         pg = self.pg
         if name in ("click", "double_click", "right_click"):
             x, y = _norm_to_px(a["x"], a["y"], self.W, self.H)
-            pg.moveTo(x, y, duration=0.25)
+            pg.moveTo(x, y, duration=0.04)
             {"click": pg.click, "double_click": pg.doubleClick, "right_click": pg.rightClick}[name]()
-            time.sleep(0.9)
             return f"{name} at pixel ({x},{y})"
         if name == "type":
             self._type(a["text"])
             if a.get("press_enter"):
                 pg.press("enter")
-            time.sleep(0.8)
             return f"typed {len(a['text'])} chars" + (" + Enter" if a.get("press_enter") else "")
         if name == "key":
-            self._press(a["keys"]); time.sleep(0.8)
+            self._press(a["keys"])
             return f"pressed {a['keys']}"
         if name == "scroll":
-            pg.moveTo(self.W // 2, self.H // 2, duration=0.15)
+            pg.moveTo(self.W // 2, self.H // 2, duration=0.02)
             pg.scroll(-600 if a.get("direction") == "down" else 600)
-            time.sleep(0.7)
             return f"scrolled {a.get('direction', 'down')}"
         if name == "goto":
             url = a["url"] if re.match(r"^\w+://|^about:", a["url"]) else "https://" + a["url"]
-            pg.hotkey("ctrl", "l"); time.sleep(0.3)
-            self._type(url); pg.press("enter"); time.sleep(2.5)
+            pg.hotkey("ctrl", "l"); time.sleep(0.08)
+            self._type(url); pg.press("enter")
             return f"navigated to {url}"
         if name == "wait":
-            time.sleep(float(a.get("seconds", 1))); return "waited"
+            time.sleep(float(a.get("seconds", 1)))
+            return "waited"
         raise ValueError(f"桌面模式不支持动作 {name}")
 
     def close(self):
@@ -657,7 +878,7 @@ class DesktopEnv:
         shutil.rmtree(self._tmp, ignore_errors=True)
 
 
-# ═══════════════════════════ 浏览器：Playwright（DOM 辅助 + 坐标点击）═══════════════════════════
+# ═══════════════════════════ 浏览器：Playwright（常驻 Chromium + DOM 辅助点击）═══════════════════════════
 _JS_PROBE = """([x, y]) => {
   const el = document.elementFromPoint(x, y); if (!el) return null;
   const SEL = 'a,button,input,select,textarea,summary,label,[role=button],[role=link],[role=tab],[role=menuitem],[role=checkbox],[role=option],[onclick]';
@@ -667,25 +888,40 @@ _JS_PROBE = """([x, y]) => {
           cx: r.left + r.width / 2, cy: r.top + r.height / 2, w: r.width, h: r.height};
 }"""
 _SNAP_TAGS = {"button", "input", "select", "textarea", "summary"}
+_PW = globals().get("_PW") or {"pw": None, "browser": None}          # 常驻：整个 Kernel 只启动一次 Chromium
+
+
+def _shared_browser():
+    from playwright.sync_api import sync_playwright
+    b = _PW["browser"]
+    if b is not None:
+        try:
+            if b.is_connected():
+                return b
+        except Exception:
+            pass
+    if _PW["pw"] is None:
+        _PW["pw"] = sync_playwright().start()
+    _PW["browser"] = _PW["pw"].chromium.launch(headless=True, args=[
+        "--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu", "--disable-extensions",
+        "--disable-background-networking", "--mute-audio"])
+    return _PW["browser"]
 
 
 class BrowserEnv:
-    """无头 Chromium：截图=页面视口，点击=坐标 + DOM 探测（回传被点元素、按钮类自动吸附到几何中心，减少边缘误点）。"""
+    """常驻 Chromium + 每任务新 context（≈50ms）。点击=坐标 + DOM 探测（按钮类自动吸附到几何中心）。"""
     mode = "browser"
+    settle = dict(first_change_ms=700, max_ms=2500)
 
     def __init__(self, start_url="about:blank"):
-        from playwright.sync_api import sync_playwright     # 须在“创建线程”内使用（任务线程）
         self.W, self.H = SCREEN_W, SCREEN_H
-        self.pw = sync_playwright().start()
-        self.browser = self.pw.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
-        self.ctx = self.browser.new_context(viewport={"width": self.W, "height": self.H}, device_scale_factor=1,
-                                            locale="zh-CN")
+        self.browser = _shared_browser()
+        self.ctx = self.browser.new_context(viewport={"width": self.W, "height": self.H}, device_scale_factor=1, locale="zh-CN")
         self.page = None
         self.ctx.on("page", self._adopt)
         self._adopt(self.ctx.new_page())
         if start_url and start_url != "about:blank":
             self.page.goto(start_url, wait_until="domcontentloaded", timeout=30000)
-            self.page.wait_for_timeout(500)
 
     def _adopt(self, page):
         self.page = page
@@ -697,14 +933,7 @@ class BrowserEnv:
             self.page = self.ctx.pages[-1]
 
     def screenshot(self):
-        return Image.open(io.BytesIO(self.page.screenshot(type="png", timeout=15000))).convert("RGB")
-
-    def _settle(self):
-        try:
-            self.page.wait_for_load_state("domcontentloaded", timeout=4000)
-        except Exception:
-            pass
-        self.page.wait_for_timeout(600)
+        return Image.open(io.BytesIO(self.page.screenshot(type="jpeg", quality=85, timeout=15000))).convert("RGB")
 
     def _where(self):
         try:
@@ -721,76 +950,88 @@ class BrowserEnv:
                 info = p.evaluate(_JS_PROBE, [x, y])
             except Exception:
                 pass
-            if info and info["tag"] in _SNAP_TAGS and info["w"] * info["h"] < 0.25 * self.W * self.H:
-                x, y = int(info["cx"]), int(info["cy"])                    # DOM 吸附
-            p.mouse.move(x, y, steps=6)
-            if name == "double_click":
-                p.mouse.dblclick(x, y)
-            elif name == "right_click":
-                p.mouse.click(x, y, button="right")
-            else:
-                p.mouse.click(x, y)
-            self._settle()
+            if info and info["tag"] in _SNAP_TAGS and info["w"] * info["h"] < 90000:       # 小控件吸附到中心
+                x, y = int(info["cx"]), int(info["cy"])
+            kw = {"button": "right"} if name == "right_click" else ({"click_count": 2} if name == "double_click" else {})
+            p.mouse.click(x, y, **kw)
             hit = f"<{info['tag']}> '{info['text']}'" if info else "nothing"
             return f"{name} at pixel ({x},{y}) hit {hit}{self._where()}"
         if name == "type":
-            p.keyboard.type(a["text"], delay=15)
+            p.keyboard.type(a["text"], delay=0)
             if a.get("press_enter"):
                 p.keyboard.press("Enter")
-            self._settle()
             return f"typed {len(a['text'])} chars" + (" + Enter" if a.get("press_enter") else "") + self._where()
         if name == "key":
             for combo in _combos(a["keys"]):
                 p.keyboard.press("+".join(_PW_KEYS.get(k, k) for k in combo))
-            self._settle()
             return f"pressed {a['keys']}{self._where()}"
         if name == "scroll":
             p.mouse.move(self.W // 2, self.H // 2)
             p.mouse.wheel(0, self.H * 0.7 * (1 if a.get("direction") == "down" else -1))
-            p.wait_for_timeout(500)
             return f"scrolled {a.get('direction', 'down')}"
         if name == "goto":
             url = a["url"] if re.match(r"^\w+://|^about:", a["url"]) else "https://" + a["url"]
             p.goto(url, wait_until="domcontentloaded", timeout=30000)
-            self._settle()
             return f"navigated{self._where()}"
         if name == "wait":
-            p.wait_for_timeout(int(float(a.get("seconds", 1)) * 1000)); return "waited"
+            p.wait_for_timeout(int(float(a.get("seconds", 1)) * 1000))
+            return "waited"
         raise ValueError(f"浏览器模式不支持动作 {name}")
 
-    def close(self):
-        for fn in (lambda: self.ctx.close(), lambda: self.browser.close(), lambda: self.pw.stop()):
-            try:
-                fn()
-            except Exception:
-                pass
+    def close(self):                                         # 只关 context，浏览器进程保留
+        try:
+            self.ctx.close()
+        except Exception:
+            pass
 
 
 def make_env(mode, start_url="about:blank"):
     return DesktopEnv(start_url) if mode == "desktop" else BrowserEnv(start_url)
 
 
-print("✅ Cell 3 完成：DesktopEnv(pyautogui) + BrowserEnv(Playwright) 就绪")
+print("✅ Cell 3 完成：常驻 Worker + BrowserEnv(Playwright) + DesktopEnv(pyautogui) + 自适应稳定等待")
 
 
-# %% ═══════════ Cell 4/4 · 智能体循环 + API 服务 + 公网隧道 + 自检 ═══════════
+
+# %% ═══════════ Cell 4/4 · 智能体循环 + API 服务（协议 v3）+ 公网隧道 + 自检 ═══════════
+# 协议 v3（与 PowerShell 7 客户端 / 网页浏览器模拟器完全一致）：
+#   GET  /health                      → {ok, service:"holo", version, protocol, model_state, model_detail, gpus, busy, stats}
+#   GET  /logs?after=N                → {ok, next, lines[]}                       （校验 Token + 看服务端日志）
+#   POST /step?wait=25                → {job, status, result?}  模型 25s 内完成则【一次往返】直接带 result（无轮询延迟）
+#   GET  /jobs/{id}?wait=20           → {job, status, result?}  长轮询：完成即返回，不再 900ms 睡眠轮询
+#   POST /locate                      → {ok, x, y, raw}
+#   POST /tasks | GET /tasks/{id}     → 服务端自带浏览器的完整任务循环（网页模拟器用）
 import os, re, time, json, uuid, secrets, threading, subprocess, traceback
-from typing import List
+from collections import OrderedDict, deque
+from concurrent.futures import ThreadPoolExecutor
+from typing import List, Optional
 import requests, uvicorn
 from fastapi import FastAPI, Depends, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
+VERSION, PROTOCOL = "3.0", 3
 PORT = 8000
-RUN_SELFTEST = True        # 启动后用内置 /demo 页面跑一遍「截图→定位→执行」，确认整条链路通
-KEEP_ALIVE = True          # 末尾阻塞保持服务在线（Kaggle 里请保持本 Cell 运行；要执行别的 Cell 先点停止）
+RUN_SELFTEST = True        # 启动后用内置 /demo 页面跑一遍「截图→决策→执行」
+KEEP_ALIVE = True          # 末尾阻塞保持服务在线（Kaggle 里请保持本 Cell 运行）
 TOKEN = globals().get("TOKEN") or os.environ.get("HOLO_TOKEN") or secrets.token_urlsafe(9)
 TASKS = globals().get("TASKS") or {}
-RUN_LOCK = globals().get("RUN_LOCK") or threading.Lock()          # 同一时刻只跑一个任务（一块 GPU / 一块屏幕）
+JOBS = globals().get("JOBS") or OrderedDict()
+JOB_POOL = globals().get("JOB_POOL") or ThreadPoolExecutor(max_workers=1)      # 一块 GPU：推理串行
+LOGS = globals().get("LOGS") or deque(maxlen=800)
+LOG_SEQ = globals().get("LOG_SEQ") or {"n": 0}
+ACTIVE = globals().get("ACTIVE") or {"task": None}
 
 
-# ───────────────────────── 智能体主循环：截图 → 决策 → 定位(+精修) → 执行 → 验证 ─────────────────────────
+def log(msg):
+    LOG_SEQ["n"] += 1
+    LOGS.append((LOG_SEQ["n"], time.strftime("%H:%M:%S ") + str(msg)))
+    print(msg)
+
+
+# ───────────────────────── 智能体主循环：截图 → 决策 → 执行 → 自适应稳定 ─────────────────────────
 def fmt_action(name, a):
     parts = [f"{k}={json.dumps(a[k], ensure_ascii=False)}" for k in ("element", "text", "keys", "direction", "url", "seconds", "content") if k in a]
     if "x" in a:
@@ -813,71 +1054,66 @@ def run_task(t):
     env = None
     try:
         t.status = "running"
-        print(f"[task {t.id}] ▶ {t.mode} | {t.goal}")
+        log(f"[task {t.id}] ▶ {t.mode} | {t.goal}")
+        t_env = time.perf_counter()
         env = make_env(t.mode, t.start_url)
+        log(f"[task {t.id}] 环境就绪 {(time.perf_counter() - t_env) * 1000:.0f} ms")
         img = env.screenshot()
         history, last, repeats, invalid = [], None, 0, 0
         for i in range(1, t.max_steps + 1):
             if t.stop:
                 t.status = "stopped"
                 return
-            ms, t0 = {}, time.time()
-            name, args, thought, raw = policy_step(t.goal, history, img, t.mode, t.think_budget)
-            ms["policy"] = round(time.time() - t0, 1)
-            step = {"i": i, "thumb": img_to_b64(img, q=62, max_w=960), "w": img.width, "h": img.height,
-                    "thought": thought, "raw": raw[:300], "action": None, "point": None, "refined": None,
-                    "localized": False, "result": "", "changed": None, "ms": ms, "final": False}
-            if name is None:
+            res = decide(t.goal, history, img, t.mode, t.refine, t.think_budget)
+            ms = dict(res.get("timing", {}))
+            step = {"i": i, "thumb": img_to_b64(img, q=55, max_w=640), "w": img.width, "h": img.height,
+                    "thought": res.get("thought", ""), "raw": res.get("raw", "")[:300], "action": None, "point": None,
+                    "refined": res.get("refined"), "localized": res.get("localized", False),
+                    "result": "", "changed": None, "ms": ms, "final": False}
+            if not res.get("ok"):
                 invalid += 1
-                step["result"] = "模型输出无法解析，已跳过：" + raw[:100]
+                step["result"] = "决策失败：" + str(res.get("error", ""))[:100]
                 history.append(f"{i}. (your output was not a valid tool call, call exactly one tool)")
                 t.steps.append(step)
-                print(f"[task {t.id}] step {i}: ⚠ 无法解析 {raw[:80]!r}")
+                log(f"[task {t.id}] step {i}: ⚠ {step['result']}")
                 if invalid >= 3:
-                    t.status, t.error = "failed", "模型连续 3 次输出无法解析"
+                    t.status, t.error = "failed", "模型连续 3 次决策失败"
                     return
                 continue
             invalid = 0
-            if name == "answer":
-                step.update(action={"name": name, "args": args}, final=True, result="任务结束")
-                t.answer, t.status = args.get("content", ""), "done"
-                t.steps.append(step)
-                print(f"[task {t.id}] ✅ 完成 answer={t.answer!r}")
-                return
-            t0 = time.time()
-            try:
-                args, info = ground_action(img, name, dict(args), t.refine)
-            except Exception as e:
-                step["result"] = f"ERROR: {e}"
-                history.append(f"{i}. {fmt_action(name, args)} -> ERROR: could not locate the target")
-                t.steps.append(step)
-                continue
-            ms["ground"] = round(time.time() - t0, 1)
+            name, args = res["name"], res["args"]
             step["action"] = {"name": name, "args": args}
-            step["refined"], step["localized"] = info["refined"], info["localized"]
             if "x" in args:
                 step["point"] = [args["x"], args["y"]]
-            sig = (name, args.get("x", 0) // 25, args.get("y", 0) // 25, args.get("text"), args.get("keys"),
-                   args.get("direction"), args.get("url"))
+            if name == "answer":
+                step.update(final=True, result="任务结束")
+                t.answer, t.status = args.get("content", ""), "done"
+                t.steps.append(step)
+                log(f"[task {t.id}] ✅ 完成 answer={t.answer!r}")
+                return
+            sig = (name, args.get("x", 0) // 25, args.get("y", 0) // 25, args.get("text"), args.get("keys"), args.get("direction"), args.get("url"))
             repeats = repeats + 1 if sig == last else 1
             last = sig
-            t0 = time.time()
+            t0 = time.perf_counter()
             try:
                 result = env.act(name, args)
             except Exception as e:
                 result = f"ERROR: {type(e).__name__}: {str(e)[:160]}"
-            ms["act"] = round(time.time() - t0, 1)
-            img2 = env.screenshot()
-            changed = screen_diff(img, img2) > 0.03
+            ms["act"] = round((time.perf_counter() - t0) * 1000)
+            if name == "wait":
+                img2, changed, settle_ms = env.screenshot(), True, 0.0
+            else:
+                img2, changed, settle_ms = wait_stable(env, img, **env.settle)
+            ms["settle"] = round(settle_ms)
             hint = ""
             if not changed:
                 hint = " WARNING: nothing changed on screen, do not repeat this; try something different."
-            if repeats >= 3:
-                hint += f" You already repeated the same action {repeats} times."
+                if repeats >= 3:
+                    hint += f" You already repeated the same action {repeats} times."
             history.append(f"{i}. {fmt_action(name, args)} -> {result[:220]}; {'screen changed' if changed else 'screen did NOT change'}.{hint}")
             step.update(result=result, changed=changed)
             t.steps.append(step)
-            print(f"[task {t.id}] step {i}: {fmt_action(name, args)[:110]} | {'变化' if changed else '无变化'} | {ms}")
+            log(f"[task {t.id}] step {i}: {fmt_action(name, args)[:110]} | {'变化' if changed else '无变化'} | {ms}")
             if repeats >= 5:
                 t.status, t.error = "failed", "同一动作重复 5 次仍无进展，已中止"
                 return
@@ -891,38 +1127,81 @@ def run_task(t):
             t.status = "failed"
         if env:
             env.close()
-        RUN_LOCK.release()
-        print(f"[task {t.id}] ■ {t.status} {t.error or ''}")
+        ACTIVE["task"] = None
+        log(f"[task {t.id}] ■ {t.status} {t.error or ''}")
 
 
-def submit_task(goal, mode="browser", start_url="about:blank", max_steps=15, refine=True, think_budget=0):
+def submit_task(goal, mode="browser", start_url="about:blank", max_steps=15, refine=False, think_budget=0):
     if mode not in ("browser", "desktop"):
         raise HTTPException(400, "mode 只能是 browser / desktop")
-    if not RUN_LOCK.acquire(blocking=False):
+    if ACTIVE["task"] is not None:
         raise HTTPException(409, "已有任务在运行，请等待或先停止")
     if start_url == "demo":
         start_url = f"http://127.0.0.1:{PORT}/demo"
     t = Task(goal, mode, start_url, max(1, min(40, int(max_steps))), bool(refine), max(0, min(1024, int(think_budget))))
+    ACTIVE["task"] = t
     TASKS[t.id] = t
-    threading.Thread(target=run_task, args=(t,), daemon=True).start()
+    WORKER.submit(lambda: run_task(t))
     return t
 
 
+# ───────────────────────── 无状态 /step：异步 job + 长轮询 ─────────────────────────
+def _new_job():
+    j = {"id": uuid.uuid4().hex[:10], "status": "queued", "result": None, "ev": threading.Event(), "t0": time.time()}
+    JOBS[j["id"]] = j
+    while len(JOBS) > 64:
+        JOBS.popitem(last=False)
+    return j
+
+
+def _finish(j, status, result):
+    j["status"], j["result"] = status, result
+    j["ev"].set()
+
+
+def _job_view(j):
+    out = {"job": j["id"], "status": j["status"], "elapsed_ms": round((time.time() - j["t0"]) * 1000)}
+    if j["status"] in ("done", "error"):
+        out["result"] = j["result"]
+    return out
+
+
+def _run_step_job(j, req, img_bytes):
+    if time.time() - j["t0"] > 180:
+        _finish(j, "error", {"ok": False, "error": "任务排队超时（客户端可能已放弃）"})
+        return
+    j["status"] = "running"
+    try:
+        img = bytes_to_img(img_bytes)
+        mode = req.mode or ("windows" if str(req.os).lower().startswith("win") else (req.os if req.os in ENV_DESC else "desktop"))
+        res = decide(req.goal, req.history, img, mode, req.refine, req.think_budget, img_bytes=img_bytes)
+        log(f"[step {j['id']}] {res.get('name')} {res.get('args', '')} | {res.get('timing')}{' | cache' if res.get('cached') else ''}")
+        _finish(j, "done" if res.get("ok") else "error", res)
+    except Exception as e:
+        traceback.print_exc()
+        _finish(j, "error", {"ok": False, "error": f"{type(e).__name__}: {e}"[:300]})
+
+
 # ───────────────────────── FastAPI ─────────────────────────
-DEMO_HTML = """<!doctype html><html lang="zh"><meta charset="utf-8"><title>Holo Demo</title>
-<style>body{font-family:system-ui,"Noto Sans CJK SC",sans-serif;margin:0;background:#f1f5f9}
+DEMO_HTML = """<!doctype html><html><head><meta charset="utf-8"><title>Holo Demo</title><style>
+body{font-family:system-ui,"Noto Sans CJK SC",sans-serif;margin:0;background:#f1f5f9}
 header{background:#0f172a;color:#fff;padding:18px 32px;font-size:22px}
 main{max-width:760px;margin:48px auto;background:#fff;padding:36px;border-radius:16px;box-shadow:0 4px 24px #0002}
 input{font-size:20px;padding:12px 16px;width:360px;border:2px solid #cbd5e1;border-radius:10px}
 button{font-size:20px;padding:12px 28px;border:0;border-radius:10px;margin-left:10px;cursor:pointer}
-#go{background:#2563eb;color:#fff}#reset{background:#e2e8f0}#out{margin-top:36px;font-size:28px;color:#16a34a;font-weight:700;min-height:40px}</style>
-<header>Holo Demo 页面</header><main><h2>你叫什么名字？ / What is your name?</h2>
-<input id="name" placeholder="your name"><button id="go" onclick="document.getElementById('out').textContent='Hello, '+(document.getElementById('name').value||'stranger')+'!'">Submit</button>
-<button id="reset" onclick="document.getElementById('out').textContent='';document.getElementById('name').value=''">Reset</button>
-<div id="out"></div></main></html>"""
+#go{background:#2563eb;color:#fff}#reset{background:#e2e8f0}
+#out{margin-top:36px;font-size:28px;color:#16a34a;font-weight:700;min-height:40px}</style></head><body>
+<header>Holo Demo 页面</header><main><p>你叫什么名字？ / What is your name?</p>
+<input id="name" placeholder="Your name"><button id="go">Submit</button><button id="reset">Reset</button>
+<div id="out"></div></main><script>
+document.getElementById('go').onclick=function(){var v=document.getElementById('name').value.trim();
+document.getElementById('out').textContent=v?('你好，'+v+'！ Hello, '+v+'!'):''};
+document.getElementById('reset').onclick=function(){document.getElementById('name').value='';document.getElementById('out').textContent=''};
+</script></body></html>"""
 
-app = FastAPI(title="Holo3.1 Computer Use")
+app = FastAPI(title="Holo3.1 Computer Use", version=VERSION)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 
 def auth(authorization: str = Header(None)):
@@ -935,7 +1214,7 @@ class TaskReq(BaseModel):
     mode: str = "browser"
     start_url: str = "about:blank"
     max_steps: int = 15
-    refine: bool = True
+    refine: bool = False
     think_budget: int = 0
 
 
@@ -943,8 +1222,9 @@ class StepReq(BaseModel):
     goal: str
     screenshot_b64: str
     history: List[str] = []
-    mode: str = "desktop"
-    refine: bool = True
+    os: str = "windows"
+    mode: Optional[str] = None
+    refine: bool = False
     think_budget: int = 0
 
 
@@ -955,12 +1235,51 @@ class LocateReq(BaseModel):
 
 @app.get("/health")
 def health():
-    return {"ok": True, "model": MODEL_ID, "quant": QUANT, "gpus": N_GPU, "busy": RUN_LOCK.locked(), "version": "1.0"}
+    return {"ok": True, "service": "holo", "version": VERSION, "protocol": PROTOCOL,
+            "model_state": "ready" if model is not None else "loading",
+            "model_detail": f"{MODEL_ID} · {QUANT}", "model": MODEL_ID, "quant": QUANT, "gpus": N_GPU,
+            "busy": ACTIVE["task"] is not None or WORKER.busy, "img_max_side": IMG_MAX_SIDE,
+            "stats": {**STATS, "avg_gen_ms": round(STATS["gen_ms"] / STATS["calls"]) if STATS["calls"] else 0}}
+
+
+@app.get("/logs", dependencies=[Depends(auth)])
+def get_logs(after: int = 0):
+    lines = [(n, s) for n, s in list(LOGS) if n > after]
+    return {"ok": True, "next": LOG_SEQ["n"], "lines": [s for _, s in lines[-200:]]}
 
 
 @app.get("/demo", response_class=HTMLResponse)
 def demo():
     return DEMO_HTML
+
+
+@app.post("/step", dependencies=[Depends(auth)])
+def step_api(req: StepReq, wait: float = 0):
+    """无状态单步：客户端发来截图，返回下一步动作。wait>0 时在服务端等结果（一次往返，无轮询）。"""
+    img_bytes = b64_to_bytes(req.screenshot_b64)
+    j = _new_job()
+    JOB_POOL.submit(_run_step_job, j, req, img_bytes)
+    if wait > 0:
+        j["ev"].wait(min(wait, 55))
+    return _job_view(j)
+
+
+@app.get("/jobs/{jid}", dependencies=[Depends(auth)])
+def get_job(jid: str, wait: float = 0):
+    j = JOBS.get(jid)
+    if not j:
+        raise HTTPException(404, "job 不存在")
+    if wait > 0 and j["status"] not in ("done", "error"):
+        j["ev"].wait(min(wait, 45))
+    return _job_view(j)
+
+
+@app.post("/locate", dependencies=[Depends(auth)])
+def locate_api(req: LocateReq):
+    t0 = time.perf_counter()
+    p, raw = localize(b64_to_img(req.screenshot_b64), req.element)
+    return {"ok": p is not None, "x": p[0] if p else None, "y": p[1] if p else None, "raw": raw,
+            "ms": round((time.perf_counter() - t0) * 1000)}
 
 
 @app.post("/tasks", dependencies=[Depends(auth)])
@@ -987,28 +1306,8 @@ def stop_task(tid: str):
     return {"ok": True}
 
 
-@app.post("/step", dependencies=[Depends(auth)])
-def step_api(req: StepReq):
-    """无状态单步接口：本地电脑客户端把截图发来，返回下一步动作（[0,1000] 归一化坐标）。"""
-    img = b64_to_img(req.screenshot_b64)
-    name, args, thought, raw = policy_step(req.goal, req.history, img, req.mode, req.think_budget)
-    if name is None:
-        return {"ok": False, "error": "模型输出无法解析", "raw": raw[:300]}
-    try:
-        args, info = ground_action(img, name, dict(args), req.refine)
-    except Exception as e:
-        return {"ok": False, "error": str(e)}
-    return {"ok": True, "name": name, "args": args, "thought": thought, **info}
-
-
-@app.post("/locate", dependencies=[Depends(auth)])
-def locate_api(req: LocateReq):
-    p, raw = localize(b64_to_img(req.screenshot_b64), req.element)
-    return {"ok": p is not None, "x": p[0] if p else None, "y": p[1] if p else None, "raw": raw}
-
-
 # ───────────────────────── 启动服务 + 隧道 ─────────────────────────
-if globals().get("_SERVER") is not None:                                  # 重复运行本 Cell：先关旧服务
+if globals().get("_SERVER") is not None:                    # 重复运行本 Cell：先关旧服务
     _SERVER.should_exit = True
     time.sleep(1.5)
 if globals().get("_TUNNEL") is not None:
@@ -1017,35 +1316,37 @@ if globals().get("_TUNNEL") is not None:
     except Exception:
         pass
 
-_SERVER = uvicorn.Server(uvicorn.Config(app, host="0.0.0.0", port=PORT, log_level="warning"))
+_SERVER = uvicorn.Server(uvicorn.Config(app, host="0.0.0.0", port=PORT, log_level="warning", access_log=False))
 threading.Thread(target=_SERVER.run, daemon=True).start()
-for _ in range(60):
+for _ in range(120):
     try:
         if requests.get(f"http://127.0.0.1:{PORT}/health", timeout=2).ok:
             break
     except Exception:
-        time.sleep(0.5)
+        time.sleep(0.25)
 else:
     raise RuntimeError("API 服务启动失败（端口被占用？把 PORT 改成 8001 再试）")
-print(f"✅ 本地 API 已启动 :{PORT}")
+log(f"✅ 本地 API 已启动 :{PORT}（协议 v{PROTOCOL}）")
 
 
 def start_tunnel():
     global _TUNNEL
     box = {"url": None}
-    _TUNNEL = subprocess.Popen(["/tmp/cloudflared", "tunnel", "--url", f"http://127.0.0.1:{PORT}", "--no-autoupdate"],
+    # http2：Kaggle 容器里 UDP/QUIC 常被拦，默认 quic 会先超时再回退（多等 10~30s）
+    _TUNNEL = subprocess.Popen(["/tmp/cloudflared", "tunnel", "--url", f"http://127.0.0.1:{PORT}", "--no-autoupdate",
+                                "--protocol", "http2"],
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
     def reader():
-        for line in _TUNNEL.stdout:                                       # 持续读，避免管道写满
+        for line in _TUNNEL.stdout:                         # 持续读，避免管道写满
             m = re.search(r"https://[a-z0-9\-]+\.trycloudflare\.com", line)
             if m and not box["url"]:
                 box["url"] = m.group(0)
     threading.Thread(target=reader, daemon=True).start()
-    for _ in range(90):
+    for _ in range(180):
         if box["url"]:
             return box["url"]
-        time.sleep(0.5)
+        time.sleep(0.25)
     return None
 
 
@@ -1054,37 +1355,40 @@ try:
     PUBLIC_URL = start_tunnel()
 except Exception as e:
     print("cloudflared 启动失败：", repr(e)[:200])
-if not PUBLIC_URL and os.environ.get("NGROK_TOKEN"):                      # 备选：ngrok（需 NGROK_TOKEN）
+if not PUBLIC_URL and os.environ.get("NGROK_TOKEN"):        # 备选：ngrok（需 NGROK_TOKEN）
     subprocess.run("pip install -q pyngrok", shell=True)
     from pyngrok import ngrok
     ngrok.set_auth_token(os.environ["NGROK_TOKEN"])
     PUBLIC_URL = ngrok.connect(PORT, "http").public_url.replace("http://", "https://")
+
 if PUBLIC_URL:
-    for _ in range(40):                                                   # 等 DNS 生效
+    for _ in range(40):                                     # 等 DNS 生效
         try:
             if requests.get(PUBLIC_URL + "/health", timeout=6).ok:
                 break
         except Exception:
-            time.sleep(1.5)
+            time.sleep(1.0)
 
 print("\n" + "═" * 64)
 if PUBLIC_URL:
-    print("🎉 部署成功！把下面这一行「连接串」粘贴到网页【浏览器模拟器 → 连接 Kaggle】：\n")
+    print("🎉 部署成功！把下面这一行「连接串」粘贴到网页【浏览器模拟器 → 连接 Kaggle】，或 PowerShell 的 -Connect 参数：\n")
     print(f"   {PUBLIC_URL}#{TOKEN}\n")
     print(f"   URL  : {PUBLIC_URL}\n   TOKEN: {TOKEN}")
 else:
     print("⚠️ 公网隧道未建立（检查 Internet 是否 On）。服务仍在本机 :%d 运行；Token=%s" % (PORT, TOKEN))
 print("═" * 64 + "\n")
 
-# ───────────────────────── 自检：完整跑一遍 截图→定位→执行 ─────────────────────────
+# ───────────────────────── 自检：完整跑一遍 截图→决策→执行 ─────────────────────────
 if RUN_SELFTEST:
     print("🧪 自检任务（浏览器模式，内置 /demo 页面）...")
     _t = submit_task("In the page, click the name input box, type Holo, click the blue Submit button, "
                      "then call answer with the green greeting text shown on the page.",
                      mode="browser", start_url="demo", max_steps=8)
     while _t.status in ("queued", "running"):
-        time.sleep(1)
-    print(f"🧪 自检结果：{_t.status} | answer={_t.answer!r} | 步数={len(_t.steps)} | {_t.error or ''}")
+        time.sleep(0.3)
+    _tot = [sum(v for v in s["ms"].values()) for s in _t.steps]
+    print(f"🧪 自检结果：{_t.status} | answer={_t.answer!r} | 步数={len(_t.steps)} | "
+          f"平均每步 {sum(_tot) / max(1, len(_tot)):.0f} ms | {_t.error or ''}")
     print("   ✅ 链路已跑通" if _t.status == "done" else "   ⚠️ 自检未完成：见上方 step 日志；服务仍可用，可在网页里重试")
 
 if KEEP_ALIVE:
