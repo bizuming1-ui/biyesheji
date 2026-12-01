@@ -1,7 +1,7 @@
 (base) PS C:\Windows\System32> #Requires -Version 7.0
 (base) PS C:\Windows\System32> <#
 >> .SYNOPSIS
->>   Holo PC Agent v3 —— 用 PowerShell 7 把【本机 Windows 电脑】交给 Kaggle 上的 Holo3.1 模型操控（毫秒级本地链路）。
+>>   Holo PC Agent v3.1 —— 用 PowerShell 7 把【本机 Windows 电脑】交给 Kaggle 上的 Holo3.1 模型操控（毫秒级本地链路）。
 >> .DESCRIPTION
 >>   循环： 截屏(GDI) → POST /step?wait=25（一次往返）→ 模型返回动作 → SendInput 执行 → 自适应等待画面稳定 → 下一步。
 >>   v3 相对 v2 的提速：
@@ -10,6 +10,8 @@
 >>     · 指纹/差异/稳定检测在编译后的 C# 内完成；文本一次 SendInput 批量发送
 >>     · HttpClient 长连接 + 服务端长轮询（不再 900ms 睡眠轮询、不再每次重新握手）
 >>     · C# 编译结果缓存成 DLL（第二次启动省 ~1s）
+>>   v3.1 修复：① 粘贴进控制台运行时缺少连接串不再直接报错退出，改为交互询问 ② DPI 感知改用 PerMonitorV2（回退 SetProcessDPIAware）
+>>           ③ 连接串自动去掉引号/空白/不可见字符 ④ 启动时检测管理员窗口权限提示 ⑤ 隧道断开（HTTP 530）给出明确提示
 >>   安全： ① 开始前倒计时  ② 鼠标甩到屏幕左上角 = 立即中止  ③ 按住 Esc = 中止  ④ -Confirm 每步确认
 >>          ⑤ 疑似危险命令（format / rm -rf / shutdown …）强制二次确认
 >> .EXAMPLE
@@ -41,12 +43,19 @@
 (base) PS C:\Windows\System32>
 (base) PS C:\Windows\System32> # ───────────────────────── 连接参数 ─────────────────────────
 (base) PS C:\Windows\System32> if (-not [string]::IsNullOrWhiteSpace($Connect)) { $Server = $Connect }
+(base) PS C:\Windows\System32> if ([string]::IsNullOrWhiteSpace($Server)) {
+>>     # 修复：整段脚本被「粘贴进控制台」运行时没有 -Connect，旧版直接 throw；现在改为询问
+>>     Write-Host "未提供连接串。请粘贴 Kaggle Cell 4 打印的那一行（形如 https://xxx.trycloudflare.com#TOKEN）" -ForegroundColor Yellow
+>>     $Server = Read-Host "连接串"
+>> }
+未提供连接串。请粘贴 Kaggle Cell 4 打印的那一行（形如 https://xxx.trycloudflare.com#TOKEN）
+连接串:https://style-nowhere-reflected-scan.trycloudflare.com#NFefdKyfIFeX
 (base) PS C:\Windows\System32> if ([string]::IsNullOrWhiteSpace($Server)) { throw "请用 -Connect 'https://xxx.trycloudflare.com#TOKEN'（Kaggle Cell 4 打印的那一行）" }
-Exception: 请用 -Connect 'https://xxx.trycloudflare.com#TOKEN'（Kaggle Cell 4 打印的那一行）
-(base) PS C:\Windows\System32> $Server = $Server.Trim().TrimEnd('/')
+(base) PS C:\Windows\System32> $Server = ($Server -replace '[\u200B-\u200D\uFEFF"'']', '').Trim().TrimEnd('/')            # 去掉引号、零宽字符
 (base) PS C:\Windows\System32> if ($Server -match '#') { $parts = $Server -split '#', 2; $Server = $parts[0].TrimEnd('/'); $Token = $parts[1].Trim() }
+(base) PS C:\Windows\System32> if ($Server -notmatch '^https?://') { $Server = "https://$Server" }
+(base) PS C:\Windows\System32> if ([string]::IsNullOrWhiteSpace($Token)) { $Token = Read-Host "缺少 Token（连接串里 # 后面的部分）" }
 (base) PS C:\Windows\System32> if ([string]::IsNullOrWhiteSpace($Token)) { throw "缺少 Token：连接串里 # 后面的部分，或用 -Token 传入" }
-Exception: 缺少 Token：连接串里 # 后面的部分，或用 -Token 传入
 (base) PS C:\Windows\System32>
 (base) PS C:\Windows\System32> # ───────────────────────── 原生层（C#）：DPI / 输入 / GDI 截屏 / 稳定检测 ─────────────────────────
 (base) PS C:\Windows\System32> $NativeSrc = @'
@@ -58,6 +67,7 @@ Exception: 缺少 Token：连接串里 # 后面的部分，或用 -Token 传入
 >>
 >> public static class HoloWin {
 >>     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+>>     [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);
 >>     [DllImport("user32.dll")] public static extern int GetSystemMetrics(int n);
 >>     [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT p);
 >>     [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vk);
@@ -88,7 +98,11 @@ Exception: 缺少 Token：连接串里 # 后面的部分，或用 -Token 传入
 >>     public static int LastElapsed;
 >>     public const int PW = 64, PH = 36;                       // 变化检测指纹尺寸
 >>
->>     public static void Init() { SetProcessDPIAware(); SW = GetSystemMetrics(0); SH = GetSystemMetrics(1); }
+>>     public static void Init() {
+>>         try { if (!SetProcessDpiAwarenessContext(new IntPtr(-4))) SetProcessDPIAware(); }   // PerMonitorV2；老系统回退
+>>         catch (EntryPointNotFoundException) { SetProcessDPIAware(); }
+>>         SW = GetSystemMetrics(0); SH = GetSystemMetrics(1);
+>>     }
 >>
 >>     // ───── GDI 截屏：HALFTONE 直接缩放到 w×h，返回自上而下的 BGRA（w*h*4）─────
 >>     public static byte[] Grab(int w, int h) {
@@ -270,7 +284,8 @@ Exception: 缺少 Token：连接串里 # 后面的部分，或用 -Token 传入
 >>             $code = [int]$resp.StatusCode
 >>             if ($code -ge 200 -and $code -lt 300) { return ($txt | ConvertFrom-Json -Depth 20) }
 >>             $err = "HTTP $code $($txt.Substring(0, [Math]::Min(160, $txt.Length)))"
->>             if ($code -in 400, 401, 403, 404, 409, 422) { $fatal = $err }      # 业务错误不重试
+>>             if ($code -in 400, 401, 403, 404, 409, 422) { $fatal = $err }
+>>             elseif ($code -eq 530 -or $code -eq 1033) { $err = "隧道已断开（HTTP $code）：Kaggle 那边的 Cell 4 还在运行吗？" }      # 业务错误不重试
 >>         }
 >>         catch { $err = $_.Exception.Message.Split("`n")[0] }
 >>         finally { $req.Dispose(); $cts.Dispose() }
@@ -360,7 +375,7 @@ Exception: 缺少 Token：连接串里 # 后面的部分，或用 -Token 传入
 >> }
 (base) PS C:\Windows\System32>
 (base) PS C:\Windows\System32> # ───────────────────────── 连接自检 ─────────────────────────
-(base) PS C:\Windows\System32> function Test-Connection-Holo {
+(base) PS C:\Windows\System32> function Test-HoloConnection {
 >>     Write-Host "▶ 连接 $Server ..." -ForegroundColor Cyan
 >>     $t0 = [Diagnostics.Stopwatch]::StartNew()
 >>     $h = Invoke-Holo GET '/health' $null 20
@@ -371,16 +386,15 @@ Exception: 缺少 Token：连接串里 # 后面的部分，或用 -Token 传入
 >>     catch { throw "Token 不正确或服务拒绝访问：$($_.Exception.Message)" }
 >> }
 (base) PS C:\Windows\System32>
-(base) PS C:\Windows\System32> Test-Connection-Holo
-▶ 连接  ...
-   网络抖动（调用“SendAsync”并传入“2”个参数时发生异常：“An invalid request URI was provided. Either the request URI must be an absolute URI or BaseAddress must be set.”），重试 1/3 ...
-   网络抖动（调用“SendAsync”并传入“2”个参数时发生异常：“An invalid request URI was provided. Either the request URI must be an absolute URI or BaseAddress must be set.”），重试 2/3 ...
-   网络抖动（调用“SendAsync”并传入“2”个参数时发生异常：“An invalid request URI was provided. Either the request URI must be an absolute URI or BaseAddress must be set.”），重试 3/3 ...
-Exception:
-Line |
-  22 |          if ($try -eq 4) { throw "请求失败 $Path：$err" }
-     |                            ~~~~~~~~~~~~~~~~~~~~~~~
-     | 请求失败 /health：调用“SendAsync”并传入“2”个参数时发生异常：“An invalid request URI was provided. Either the request URI must be an absolute URI or BaseAddress must be set.”
+(base) PS C:\Windows\System32> Test-HoloConnection
+▶ 连接 https://style-nowhere-reflected-scan.trycloudflare.com ...
+  ✅ 服务在线 v3.1 · 模型状态: ready Hcompany/Holo-3.1-9B · fp16 · GPU×2  (1931 ms)
+  ✅ Token 正确
+(base) PS C:\Windows\System32> $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+(base) PS C:\Windows\System32> if ($isAdmin) { Write-Host "  ℹ 当前是管理员 PowerShell：可操作管理员窗口。若目标是普通窗口且点击无效，请改用普通权限窗口。" -ForegroundColor DarkGray }
+(base) PS C:\Windows\System32> else { Write-Host "  ℹ 当前是普通权限：无法向「以管理员运行」的窗口发送输入（UIPI 限制）。" -ForegroundColor DarkGray }
+else: 术语 'else' 不会被识别为 cmdlet、函数、脚本文件或可执行程序的名称。
+请检查名称的拼写或验证路径是否正确(如果包含路径)，然后重试。
 (base) PS C:\Windows\System32> Write-Host "  🖥  主显示器 ${SW}x${SH} 物理像素；上传截图 ${script:TW}x${script:TH} JPEG q$Quality" -ForegroundColor Gray
   🖥  主显示器 2560x1600 物理像素；上传截图 1024x640 JPEG q70
 (base) PS C:\Windows\System32>
